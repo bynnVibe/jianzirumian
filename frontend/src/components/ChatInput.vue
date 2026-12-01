@@ -37,7 +37,6 @@
         </div>
       </label>
       <ContextUsageBadge
-        ref="ctxBadgeRef"
         class="ctx-badge-slot"
         :session-id="store.currentSessionId || ''"
       />
@@ -337,11 +336,7 @@ onMounted(async () => {
   }
 })
 
-// 上下文用量缩略图：每轮回答结束后刷新当前窗口水位（切换会话由组件自行 watch prop）
-const ctxBadgeRef = ref(null)
-watch(() => store.isGenerating, (v) => {
-  if (!v) ctxBadgeRef.value?.refresh()
-})
+// 上下文用量缩略图的刷新时机由 ContextUsageBadge 自持（done / 生成结束 / 切会话）
 
 // 我的出网配额：友好提示（公共额度用尽→联系管理员；专属配额用尽→明确报错不降级），非阻断
 const quota = ref({})

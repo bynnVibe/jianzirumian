@@ -925,6 +925,11 @@ def session_context_usage(session_id: str) -> dict:
     （多步 Agent 的整条 trace 求和会偏大），缺失时退化为段合计。
     另返回四层压缩阈值刻度、工具结果合计、最近压缩类型与 Auto 连续失败计数。
     无记录（新会话/未发起问答）时返回结构完整的空概览。
+
+    取数时机：trace 的 end_trace 在外层流 finally 里执行（要等后台摘要/记忆任务收尾），
+    而前端在收到 done 时即刷新缩略图。若只认 status!='running'，本轮永远取不到，
+    徽章会滞后一轮（首轮更是空）。故放行「已 flush 过 segment 的 running trace」——
+    segment 落库发生在 answer 真实 usage 之后，此时本轮口径已确定，可立即展示。
     """
     from app.services import context_window as cw
 
@@ -945,9 +950,11 @@ def session_context_usage(session_id: str) -> dict:
     if not session_id:
         return empty
     trace = db.query_one(
-        "SELECT id, prompt_tokens, started_at FROM agent_traces"
-        " WHERE session_id = ? AND agent = 'chat' AND status != 'running'"
-        " ORDER BY started_at DESC LIMIT 1",
+        "SELECT t.id, t.prompt_tokens, t.started_at FROM agent_traces t"
+        " WHERE t.session_id = ? AND t.agent = 'chat'"
+        " AND (t.status != 'running'"
+        "      OR EXISTS(SELECT 1 FROM agent_token_segments s WHERE s.trace_id = t.id))"
+        " ORDER BY t.started_at DESC LIMIT 1",
         (session_id,),
     )
     if not trace:

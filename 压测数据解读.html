@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>压测数据解读 · 见字如面 · 单写者瓶颈实验台</title>
+<style>
+:root{
+  --bg:#0b1220; --bg2:#0e1626; --surface:#131c2e; --surface2:#182338; --overlay:#1d2a42;
+  --line:#243450; --line2:#2e4166;
+  --ink:#e8edf5; --muted:#8fa3bd; --dim:#5c6d80;
+  --cyan:#22d3ee; --cyan-d:#0e7490; --amber:#f59e0b; --amber-d:#b45309;
+  --green:#34d399; --red:#f87171; --violet:#a78bfa; --magenta:#f472b6;
+  --scrim:rgba(6,10,18,.72);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--ink);font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;line-height:1.7;font-size:15px}
+body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
+  background:
+   radial-gradient(900px 480px at 85% -10%, rgba(34,211,238,.10), transparent 60%),
+   radial-gradient(760px 520px at -12% 40%, rgba(245,158,11,.07), transparent 62%),
+   radial-gradient(600px 400px at 55% 110%, rgba(167,139,250,.06), transparent 60%),
+   repeating-linear-gradient(0deg, rgba(232,237,245,.02) 0 1px, transparent 1px 40px),
+   repeating-linear-gradient(90deg, rgba(232,237,245,.02) 0 1px, transparent 1px 40px);}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-track{background:var(--bg2)}
+::-webkit-scrollbar-thumb{background:var(--line2);border-radius:6px;border:2px solid var(--bg2)}
+::-webkit-scrollbar-thumb:hover{background:var(--cyan-d)}
+#progress{position:fixed;top:0;left:0;height:3px;width:0;background:linear-gradient(90deg,var(--cyan),var(--amber));z-index:80}
+/* nav */
+#nav{position:fixed;top:0;left:0;right:0;z-index:60;background:var(--scrim);backdrop-filter:blur(10px);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:14px;padding:10px 20px}
+#nav .brand{font-weight:800;letter-spacing:1px;color:var(--cyan);white-space:nowrap}
+#nav .brand small{color:var(--muted);font-weight:500;letter-spacing:0}
+#nav .links{display:flex;gap:4px;flex:1;overflow-x:auto}
+#nav a{color:var(--muted);text-decoration:none;font-size:13px;padding:5px 10px;border-radius:8px;white-space:nowrap;transition:.2s}
+#nav a:hover{color:var(--ink);background:var(--surface2)}
+#nav a.active{color:var(--cyan);background:var(--surface2)}
+#nav .cal{font-size:11px;color:var(--amber);border:1px solid var(--amber-d);border-radius:20px;padding:2px 10px;white-space:nowrap}
+/* control rail */
+#rail{position:sticky;top:52px;z-index:50;background:var(--bg2);border-bottom:1px solid var(--line);padding:10px 20px;display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center}
+#rail .grp{display:flex;align-items:center;gap:7px}
+#rail label{font-size:11.5px;color:var(--muted);letter-spacing:.5px}
+#rail select{background:var(--surface);color:var(--ink);border:1px solid var(--line2);border-radius:8px;padding:5px 8px;font-size:12.5px}
+#rail .seg{display:flex;border:1px solid var(--line2);border-radius:8px;overflow:hidden}
+#rail .seg button{background:var(--surface);color:var(--muted);border:none;padding:5px 11px;font-size:12px;cursor:pointer;transition:.15s}
+#rail .seg button.on{background:var(--cyan-d);color:#fff}
+#rail input[type=range]{width:130px;accent-color:var(--amber)}
+#rail .tgl{display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--muted)}
+#rail .tgl input{accent-color:var(--green);width:15px;height:15px}
+#rail button.act{background:var(--surface2);color:var(--ink);border:1px solid var(--line2);border-radius:8px;padding:5px 12px;font-size:12px;cursor:pointer;transition:.15s}
+#rail button.act:hover{border-color:var(--cyan);color:var(--cyan)}
+#rail button.act.warn:hover{border-color:var(--amber);color:var(--amber)}
+#rail .val{font-size:12px;color:var(--amber);font-weight:700;min-width:44px}
+main{max-width:1180px;margin:0 auto;padding:120px 24px 80px}
+/* hero */
+.hero{border:1px solid var(--line);border-radius:18px;padding:34px 36px;background:linear-gradient(135deg,var(--surface) 0%,var(--bg2) 60%,#12203a 100%);position:relative;overflow:hidden;margin-bottom:30px}
+.hero::after{content:"";position:absolute;right:-70px;top:-70px;width:280px;height:280px;border-radius:50%;background:radial-gradient(circle,rgba(34,211,238,.22),transparent 70%)}
+.hero h1{font-size:30px;letter-spacing:1px}
+.hero h1 em{color:var(--cyan);font-style:normal}
+.hero .sub{color:var(--muted);margin-top:8px;font-size:14px;max-width:760px}
+.kpis{display:flex;flex-wrap:wrap;gap:12px;margin-top:20px;position:relative;z-index:1}
+.kpi{flex:1;min-width:150px;background:var(--surface2);border:1px solid var(--line2);border-radius:12px;padding:12px 16px;transition:.2s}
+.kpi:hover{transform:translateY(-2px);border-color:var(--cyan-d)}
+.kpi b{display:block;font-size:24px}
+.kpi span{font-size:12px;color:var(--muted)}
+.kpi.c b{color:var(--cyan)} .kpi.a b{color:var(--amber)} .kpi.g b{color:var(--green)} .kpi.v b{color:var(--violet)}
+h2.sec{font-size:24px;margin:52px 0 8px;letter-spacing:1px;display:flex;align-items:baseline;gap:10px}
+h2.sec .no{color:var(--cyan);font-family:Menlo,Consolas,monospace;font-size:15px}
+h2.sec::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--line2),transparent)}
+.lede{color:var(--muted);font-size:14px;margin-bottom:18px;max-width:860px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px 22px;margin:14px 0}
+.grid{display:grid;gap:14px}
+.g5{grid-template-columns:repeat(5,1fr)}
+.g2{grid-template-columns:1fr 1fr}
+@media(max-width:960px){.g5{grid-template-columns:repeat(2,1fr)}.g2{grid-template-columns:1fr}}
+/* glossary */
+.col{border-top:3px solid var(--cyan);background:var(--surface);border-radius:0 0 12px 12px;padding:14px 16px;border-left:1px solid var(--line);border-right:1px solid var(--line);border-bottom:1px solid var(--line)}
+.col h3{font-size:16px;color:var(--cyan);font-family:Menlo,Consolas,monospace}
+.col .zh{font-size:13px;color:var(--ink);font-weight:700;margin:2px 0 6px}
+.col p{font-size:12.5px;color:var(--muted)}
+.col .tip{margin-top:8px;font-size:11.5px;color:var(--amber);border-top:1px dashed var(--line2);padding-top:7px}
+.col:nth-child(2){border-top-color:var(--green)} .col:nth-child(2) h3{color:var(--green)}
+.col:nth-child(3){border-top-color:var(--violet)} .col:nth-child(3) h3{color:var(--violet)}
+.col:nth-child(4){border-top-color:var(--magenta)} .col:nth-child(4) h3{color:var(--magenta)}
+.col:nth-child(5){border-top-color:var(--red)} .col:nth-child(5) h3{color:var(--red)}
+.note{border-left:4px solid var(--cyan);background:var(--surface2);border-radius:0 10px 10px 0;padding:11px 16px;font-size:13.5px;margin:12px 0}
+.note.warn{border-left-color:var(--amber)}
+.note.good{border-left-color:var(--green)}
+.note b{color:var(--cyan)} .note.warn b{color:var(--amber)} .note.good b{color:var(--green)}
+/* table */
+.tblwrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px}
+table{width:100%;border-collapse:collapse;font-size:13.5px;min-width:640px}
+th{background:var(--surface2);color:var(--muted);text-align:left;padding:9px 12px;font-weight:600;border-bottom:1px solid var(--line2);position:sticky;top:0}
+td{padding:8px 12px;border-bottom:1px solid var(--line);font-family:Menlo,Consolas,monospace;font-size:12.5px}
+tr.row{cursor:pointer;transition:.15s}
+tr.row:hover td{background:var(--surface2)}
+tr.row.sel td{background:var(--overlay);box-shadow:inset 3px 0 0 var(--amber)}
+tr.row.health td:first-child{color:var(--cyan)}
+tr.row.auth td:first-child{color:var(--amber)}
+td .path{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px}
+td .path.h{background:var(--cyan)} td .path.a{background:var(--amber)}
+td.num{color:var(--ink)} td.tail{color:var(--magenta)} td.err{color:var(--green)}
+td.n{color:var(--dim)}
+.regime{display:inline-block;font-size:10.5px;border-radius:4px;padding:1px 7px;margin-left:8px;font-family:inherit}
+.regime.base{background:rgba(52,211,153,.15);color:var(--green)}
+.regime.gain{background:rgba(34,211,238,.15);color:var(--cyan)}
+.regime.sat{background:rgba(244,114,182,.15);color:var(--magenta)}
+.regime.lock{background:rgba(245,158,11,.18);color:var(--amber)}
+/* inspector */
+#insp{border:1px solid var(--line2);border-radius:14px;background:var(--surface);padding:18px 22px;margin-top:16px}
+#insp .head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+#insp .head b{font-size:18px;color:var(--amber)}
+#insp .metrics{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}
+#insp .m{background:var(--surface2);border:1px solid var(--line);border-radius:10px;padding:8px 14px;min-width:100px}
+#insp .m b{display:block;font-size:17px;font-family:Menlo,Consolas,monospace}
+#insp .m span{font-size:11px;color:var(--muted)}
+#insp p{font-size:13.5px;color:var(--ink)}
+/* charts */
+.chartbox{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:16px;margin:14px 0}
+.chartbox h3{font-size:15px;color:var(--ink);margin-bottom:4px}
+.chartbox .cap{font-size:12px;color:var(--muted);margin-bottom:8px}
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:6px 0}
+.legend .li{display:flex;align-items:center;gap:6px}
+.legend .sw{width:20px;height:0;border-top:3px solid}
+.legend .sw.dash{border-top-style:dashed}
+svg{width:100%;height:auto;display:block}
+svg text{font-family:Menlo,Consolas,monospace}
+/* bottleneck diagram */
+.lane{border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:10px 0;background:var(--surface)}
+.lane .t{font-weight:700;font-size:14px;margin-bottom:8px}
+.lane.h .t{color:var(--cyan)} .lane.a .t{color:var(--amber)}
+.pipe{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px}
+.pipe .node{background:var(--surface2);border:1px solid var(--line2);border-radius:8px;padding:6px 12px}
+.pipe .node.hot{border-color:var(--amber);color:var(--amber);box-shadow:0 0 12px rgba(245,158,11,.25)}
+.pipe .arr{color:var(--dim)}
+.pipe .out{font-weight:800;font-family:Menlo,Consolas,monospace}
+.lane.h .out{color:var(--cyan)} .lane.a .out{color:var(--amber)}
+/* stepper */
+#steps{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+#steps button{background:var(--surface);border:1px solid var(--line2);color:var(--muted);border-radius:10px;padding:8px 14px;font-size:13px;cursor:pointer;font-family:Menlo,Consolas,monospace;transition:.15s}
+#steps button.on{border-color:var(--amber);color:var(--amber);background:var(--overlay)}
+footer{margin-top:60px;border-top:1px solid var(--line);padding-top:20px;color:var(--dim);font-size:12px}
+.reveal{opacity:0;transform:translateY(14px);transition:opacity .6s,transform .6s}
+.reveal.on{opacity:1;transform:none}
+@media(max-width:760px){main{padding:150px 14px 60px}#rail{top:48px}.hero h1{font-size:23px}}
+@media print{#nav,#rail,#progress{display:none}main{padding:20px}.reveal{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+<div id="progress"></div>
+<nav id="nav">
+  <div class="brand">压测实验台 <small>· 见字如面</small></div>
+  <div class="links">
+    <a href="#s1">读表</a><a href="#s2">全表</a><a href="#s3">图表</a><a href="#s4">瓶颈</a><a href="#s5">逐档</a><a href="#s6">口径</a>
+  </div>
+  <div class="cal">本地开发机 · 单实例 · 非生产</div>
+</nav>
+
+<div id="rail">
+  <div class="grp"><label>路径</label><select id="fPath"><option value="both">双路径</option><option value="health">仅 health</option><option value="auth">仅 鉴权+SQLite</option></select></div>
+  <div class="grp"><label>延迟刻度</label><div class="seg" id="fScale"><button data-v="log" class="on">对数</button><button data-v="lin">线性</button></div></div>
+  <div class="grp"><label>图表指标</label><select id="fMetric"><option value="rps">req/s</option><option value="p50">p50</option><option value="p95">p95</option></select></div>
+  <div class="grp"><label>并发检视</label><input type="range" id="fConc" min="0" max="5" step="1" value="0"><span class="val" id="fConcVal">c=1</span></div>
+  <div class="grp"><label class="tgl"><input type="checkbox" id="fCount">请求数</label></div>
+  <div class="grp"><label class="tgl"><input type="checkbox" id="fSpot" checked>瓶颈聚光</label></div>
+  <div class="grp"><button class="act" id="btnReplay">▶ 重放</button><button class="act warn" id="btnReset">重置</button><button class="act" id="btnCsv">导出 CSV</button></div>
+</div>
+
+<main>
+<div class="hero reveal">
+  <h1>一张压测表，<em>两条天花板</em></h1>
+  <div class="sub">同一台机器、同一个进程，只因为一个路径每请求多了一次 <b style="color:var(--amber)">SQLite 写</b>，吞吐就从 ~150 req/s 掉到 ~6 req/s。这张表不是"性能跑分"，而是一次<b>单写者瓶颈的对照实验</b>。下面逐列、逐行、逐图把它讲透。</div>
+  <div class="kpis">
+    <div class="kpi c"><b>~150</b><span>health 服务层天花板 req/s（asyncio/CPU  bound）</span></div>
+    <div class="kpi a"><b>~6</b><span>鉴权+SQLite 写者天花板 req/s（单写者 bound）</span></div>
+    <div class="kpi v"><b>≈25×</b><span>两条路径吞吐差距 = 每请求一次写的代价</span></div>
+    <div class="kpi g"><b>0%</b><span>全档位错误率 = 只慢不崩，优雅降级</span></div>
+  </div>
+</div>
+
+<h2 class="sec" id="s1"><span class="no">01</span>怎么读这张表 · 五列 glossary</h2>
+<p class="lede">先统一口径：这是<b>闭环（closed-loop）压测</b>——每个并发级别固定 N 个 worker 不停发请求、持续 8 秒，统计完成量与延迟分位。"并发"是同时在途的请求数，不是"每秒用户数"。</p>
+<div class="grid g5">
+  <div class="col reveal"><h3>并发</h3><div class="zh">concurrency</div><p>同时在途的虚拟用户数。worker 发完一个立刻发下一个，保持 N 个请求"在路上"。</p><div class="tip">越大 ≠ 越快；超过系统容量后只增加排队。</div></div>
+  <div class="col reveal"><h3>req/s</h3><div class="zh">吞吐 throughput</div><p>8 秒内实际完成的请求数 ÷ 时间。系统"每秒干完多少活"，是产能指标。</p><div class="tip">饱和后吞吐走平，再压只涨延迟。</div></div>
+  <div class="col reveal"><h3>p50</h3><div class="zh">中位延迟</div><p>一半请求比它快。代表"典型一次请求"的体感。</p><div class="tip">看常态体验用 p50。</div></div>
+  <div class="col reveal"><h3>p95</h3><div class="zh">尾延迟</div><p>95% 请求比它快、最慢 5% 比它慢。代表"倒霉一次"的体感，对排队/锁极敏感。</p><div class="tip">p95≫p50 = 有人在长时间等待。</div></div>
+  <div class="col reveal"><h3>错误%</h3><div class="zh">失败率</div><p>非 200 或异常占比。0 = 没有崩溃/超时丢弃。</p><div class="tip">0 错误 + 高延迟 = 排队降级，不是故障。</div></div>
+</div>
+<div class="note reveal"><b>读表心法：</b>吞吐看"产能天花板"，p50 看"常态"，p95 看"尾部/排队"，错误率看"崩没崩"。四者组合才能区分<b>饱和</b>（吞吐平+延迟涨）、<b>锁竞争</b>（吞吐塌+尾延迟爆炸）与<b>故障</b>（错误率涨）。</div>
+
+<h2 class="sec" id="s2"><span class="no">02</span>完整数据表 · 点击行检视</h2>
+<p class="lede">11 行全量实测（[loadtest.py](.dev-logs/loadtest.py) 现场运行）。点击任意行，下方检视器与图表同步高亮；也可用顶部"并发检视"滑杆。</p>
+<div class="tblwrap reveal"><table id="tbl">
+<thead><tr><th>路径</th><th>并发</th><th>req/s</th><th>p50</th><th>p95</th><th>错误%</th><th class="ncol" hidden>请求数</th><th>阶段</th></tr></thead>
+<tbody></tbody>
+</table></div>
+<div id="insp" class="reveal">
+  <div class="head"><b id="inspTitle">—</b><span id="inspRegime"></span></div>
+  <div class="metrics" id="inspMetrics"></div>
+  <p id="inspText">—</p>
+</div>
+
+<h2 class="sec" id="s3"><span class="no">03</span>图表 · 吞吐与延迟的形状</h2>
+<p class="lede">左图看产能（req/s），右图看延迟分位。默认对数刻度压缩尾延迟量级；切"线性"可直观感受 p95 的爆炸。指标可切换。</p>
+<div class="grid g2">
+  <div class="chartbox reveal"><h3 id="ch1Title">吞吐 vs 并发</h3><div class="cap">健康路径走平于 ~100–150；鉴权路径塌缩到 ~5–7。</div><div class="legend" id="leg1"></div><svg id="chart1" viewBox="0 0 520 300"></svg></div>
+  <div class="chartbox reveal"><h3>延迟分位 vs 并发</h3><div class="cap">实线 p50、虚线 p95。鉴权路径 p95 秒级 = 锁等待队列。</div><div class="legend" id="leg2"></div><svg id="chart2" viewBox="0 0 520 300"></svg></div>
+</div>
+
+<h2 class="sec" id="s4"><span class="no">04</span>为什么差 25 倍 · 单写者瓶颈</h2>
+<p class="lede">两条路径唯一的结构差异：鉴权路径每请求做一次<b>会话滑动续期写</b>。SQLite（含 WAL）同一时刻只允许<b>一个写者</b>，于是并发写被串行化，形成锁等待队列。</p>
+<div class="lane h reveal"><div class="t">路径 A · health 无鉴权（只读/纯计算）</div>
+  <div class="pipe"><span class="node">N 并发</span><span class="arr">→</span><span class="node">asyncio 事件循环（非阻塞）</span><span class="arr">→</span><span class="node">CPU/loop 饱和</span><span class="arr">→</span><span class="out">~150 req/s</span></div>
+</div>
+<div class="lane a reveal"><div class="t">路径 B · 鉴权+SQLite（每请求一次写）</div>
+  <div class="pipe"><span class="node">N 并发</span><span class="arr">→</span><span class="node">鉴权读</span><span class="arr">→</span><span class="node hot">滑动续期 WRITE</span><span class="arr">→</span><span class="node hot">SQLite 单写者锁（串行）</span><span class="arr">→</span><span class="node">memories 读</span><span class="arr">→</span><span class="out">~6 req/s</span></div>
+</div>
+<div class="grid g2">
+  <div class="card reveal"><h3 style="color:var(--amber);font-size:15px">为什么 p95 ≫ p50？</h3><p style="font-size:13.5px;color:var(--muted)">锁等待是队列：中位请求等几个锁周期，尾部请求等几十个。并发越高队列越长，p95 被超线性放大（c50 时 p50 6.6s / p95 8.2s）。这是<b>竞争</b>的指纹，区别于单纯 CPU 饱和。</p></div>
+  <div class="card reveal"><h3 style="color:var(--green);font-size:15px">为什么 0 错误很重要？</h3><p style="font-size:13.5px;color:var(--muted)">系统没有丢请求、没有超时崩溃，而是让请求排队变慢——<b>优雅降级</b>。这说明瓶颈是"慢"不是"坏"，迁库即可释放，而非代码缺陷导致不可用。</p></div>
+</div>
+<div class="note warn reveal"><b>实验结论：</b>该表实测验证了架构文档所述"单机单写者 SQLite"边界。写者吞吐 ~6 req/s 就是当前鉴权路径的硬天花板；<b>每请求一次写</b>是差距的全部来源。</div>
+
+<h2 class="sec" id="s5"><span class="no">05</span>逐档叙事 · 每个并发发生了什么</h2>
+<p class="lede">用顶部滑杆或下面按钮逐档查看。叙事随路径过滤自动切换。</p>
+<div id="steps"></div>
+<div class="card reveal" id="stepCard"><p id="stepText" style="font-size:14px">—</p></div>
+
+<h2 class="sec" id="s6"><span class="no">06</span>口径、边界与迁移触发</h2>
+<div class="grid g2">
+  <div class="card reveal"><h3 style="color:var(--cyan);font-size:15px">口径（诚实声明）</h3><p style="font-size:13.5px;color:var(--muted)">本地开发机、单 uvicorn worker、SQLite WAL、每档 8s。数字是<b>方向性</b>对照，不是生产 SLA，不代表 ECS 表现。不编 QPS/P99；此表为现场实测可复跑。</p></div>
+  <div class="card reveal"><h3 style="color:var(--amber);font-size:15px">迁移触发条件</h3><p style="font-size:13.5px;color:var(--muted)">多实例 / 高并发 / 十万级+ chunk → <b>PostgreSQL</b> 替 SQLite 解写锁、FAISS 增量持久化或 <b>Milvus/Qdrant</b>、网关多实例 + 状态外置。当前定位：私有化单实例 / POC / 中小规模。</p></div>
+</div>
+<div class="note good reveal"><b>一句话总结：</b>health 路径量出 asyncio 服务层天花板（~150 req/s），鉴权路径量出 SQLite 单写者天花板（~6 req/s）；两者之差 ≈25× 即"每请求一次写"的代价，0 错误证明是降级而非故障——这正是"知道选型在什么条件下失效"的工程价值。</div>
+
+<footer>见字如面 · 压测数据解读 · 数据源 .dev-logs/loadtest_result.log（现场实测）· 单文件交互页，无外部依赖。</footer>
+</main>
+<script>
+const LEVELS=[1,5,10,20,50,100];
+const DATA={
+ health:{label:'health 无鉴权',color:'#22d3ee',rows:[
+  {c:1,rps:133.3,p50:6.3,p95:13.2,err:0,n:1067,reg:'base',txt:'基线。单请求 ~7.5ms，asyncio 事件循环轻松应付；133 req/s 基本是单核串行处理能力的体现，延迟极低（p95 13ms）。'},
+  {c:5,rps:153.2,p50:28.0,p95:65.0,err:0,n:1229,reg:'gain',txt:'峰值。少量并行带来吞吐小幅上升（153），p95 仍仅 65ms，系统未饱和——这是服务层的最佳工作点。'},
+  {c:10,rps:125.2,p50:59.3,p95:188.9,err:0,n:1004,reg:'sat',txt:'拐点。事件循环开始排队，p95 跳到 189ms（≈3×p50），吞吐不再随并发增长——产能见顶的早期信号。'},
+  {c:20,rps:96.1,p50:116.3,p95:675.9,err:0,n:788,reg:'sat',txt:'排队加剧。p95 676ms，吞吐回落到 96：并发增加只增加等待，不增加产出。'},
+  {c:50,rps:144.8,p50:289.9,p95:870.5,err:0,n:1195,reg:'sat',txt:'平台期。吞吐在 ~100–150 震荡（OS 调度方差），p95 870ms，服务层天花板显现。'},
+  {c:100,rps:100.3,p50:704.9,p95:2537.7,err:0,n:849,reg:'sat',txt:'饱和。p50 705ms、p95 2.5s，吞吐仍 ~100——典型"吞吐走平、延迟线性涨"的饱和特征，再加压只会更慢。'}]},
+ auth:{label:'鉴权+SQLite',color:'#f59e0b',rows:[
+  {c:1,rps:21.4,p50:22.1,p95:155.6,err:0,n:177,reg:'base',txt:'基线但已贵。每请求=鉴权读+滑动续期写+memories 读，单请求 ~47ms，21 req/s——比 health 慢一个数量级，成本在那次写。'},
+  {c:5,rps:7.3,p50:579.5,p95:1495.1,err:0,n:65,reg:'lock',txt:'写锁竞争出现。SQLite 单写者，续期写被串行化，p50 580ms，吞吐跌到 7.3——并发写开始排锁队列。'},
+  {c:10,rps:5.6,p50:1705.3,p95:2425.4,err:0,n:49,reg:'lock',txt:'锁队列拉长。p50 1.7s，吞吐 5.6——写者吞吐天花板 ~5–7 req/s 已经锁死，与并发数无关。'},
+  {c:20,rps:7.2,p50:2500.2,p95:5523.5,err:0,n:65,reg:'lock',txt:'p95 5.5s。部分请求等了很多个锁周期，尾延迟被超线性放大——竞争的指纹。'},
+  {c:50,rps:5.2,p50:6602.4,p95:8173.1,err:0,n:69,reg:'lock',txt:'p50 6.6s、p95 8.2s，吞吐 5.2。0 错误=只慢不崩：请求在排队而非被丢弃，优雅降级。'}]}
+};
+const REG={base:['基线','base'],gain:['并行增益','gain'],sat:['CPU/loop 饱和','sat'],lock:['单写者锁竞争','lock']};
+const state={path:'both',scale:'log',metric:'rps',concIdx:0,count:false,spot:true,focus:null};
+const $=s=>document.querySelector(s);
+function rowsOf(p){return DATA[p].rows;}
+function rowAt(p,idx){return rowsOf(p).find(r=>r.c===LEVELS[idx])||null;}
+function focusPath(){ if(state.path!=='both')return state.path; if(state.focus)return state.focus; return rowAt('auth',state.concIdx)?'auth':'health'; }
+function fmtMs(v){return v>=1000?(v/1000).toFixed(1)+'s':Math.round(v)+'ms';}
+/* table */
+function buildTable(){
+  const tb=$('#tbl tbody');tb.innerHTML='';
+  const paths=state.path==='both'?['health','auth']:[state.path];
+  paths.forEach(p=>rowsOf(p).forEach(r=>{
+    const idx=LEVELS.indexOf(r.c);
+    const tr=document.createElement('tr');tr.className='row '+p;tr.dataset.p=p;tr.dataset.idx=idx;
+    tr.innerHTML=`<td><span class="path ${p==='health'?'h':'a'}"></span>${DATA[p].label}</td><td class="num">${r.c}</td><td class="num">${r.rps}</td><td class="num">${fmtMs(r.p50)}</td><td class="tail">${fmtMs(r.p95)}</td><td class="err">${r.err}</td><td class="n ncol" ${state.count?'':'hidden'}>${r.n}</td><td><span class="regime ${REG[r.reg][1]}">${REG[r.reg][0]}</span></td>`;
+    tr.onclick=()=>{state.concIdx=idx;state.focus=p;$('#fConc').value=idx;sync();};
+    tb.appendChild(tr);
+  }));
+  document.querySelectorAll('.ncol').forEach(el=>el.hidden=!state.count);
+}
+/* inspector */
+function buildInsp(){
+  const p=focusPath(),r=rowAt(p,state.concIdx)||rowsOf(p)[0];
+  $('#inspTitle').textContent=`${DATA[p].label} · c=${r.c}`;
+  $('#inspRegime').innerHTML=`<span class="regime ${REG[r.reg][1]}">${REG[r.reg][0]}</span>`;
+  $('#inspMetrics').innerHTML=[['req/s',r.rps,'var(--cyan)'],['p50',fmtMs(r.p50),'var(--violet)'],['p95',fmtMs(r.p95),'var(--magenta)'],['错误%',r.err,'var(--green)'],['请求数',r.n,'var(--muted)']].map(m=>`<div class="m"><b style="color:${m[2]}">${m[1]}</b><span>${m[0]}</span></div>`).join('');
+  $('#inspText').textContent=r.txt;
+  document.querySelectorAll('tr.row').forEach(tr=>tr.classList.toggle('sel',tr.dataset.p===p&&+tr.dataset.idx===state.concIdx));
+}
+/* charts */
+const M={l:48,r:16,t:16,b:36},W=520,H=300;
+function x(i,n){return M.l+(W-M.l-M.r)*(n<=1?0:i/(n-1));}
+function linY(v,min,max){return H-M.b-(H-M.t-M.b)*((v-min)/(max-min||1));}
+function logY(v,min,max){const a=Math.log10(Math.max(min,1)),b=Math.log10(max);return H-M.b-(H-M.t-M.b)*((Math.log10(Math.max(v,1))-a)/(b-a||1));}
+function ticksLog(max){const t=[];for(let e=1;e<=Math.ceil(Math.log10(max));e++)t.push(Math.pow(10,e));return t;}
+function ticksLin(max){const step=Math.pow(10,Math.floor(Math.log10(max)))/2;const t=[];for(let v=0;v<=max*1.05;v+=step)t.push(v);return t;}
+function line(svg,pts,color,dash,op,animate){
+  const d=pts.map((p,i)=>(i?'L':'M')+p[0].toFixed(1)+' '+p[1].toFixed(1)).join(' ');
+  const el=document.createElementNS('http://www.w3.org/2000/svg','path');
+  el.setAttribute('d',d);el.setAttribute('fill','none');el.setAttribute('stroke',color);
+  el.setAttribute('stroke-width',dash?2:2.6);if(dash)el.setAttribute('stroke-dasharray','5 5');
+  el.setAttribute('opacity',op);svg.appendChild(el);
+  if(animate&&!dash){const L=el.getTotalLength();el.style.strokeDasharray=L;el.style.strokeDashoffset=L;el.getBoundingClientRect();el.style.transition='stroke-dashoffset 1s ease';el.style.strokeDashoffset='0';setTimeout(()=>{el.style.strokeDasharray=dash?'5 5':'none';},1100);}
+  pts.forEach(p=>{const c=document.createElementNS('http://www.w3.org/2000/svg','circle');c.setAttribute('cx',p[0]);c.setAttribute('cy',p[1]);c.setAttribute('r',3.4);c.setAttribute('fill',color);c.setAttribute('opacity',op);svg.appendChild(c);});
+  const last=pts[pts.length-1];const t=document.createElementNS('http://www.w3.org/2000/svg','text');t.setAttribute('x',last[0]-4);t.setAttribute('y',last[1]-8);t.setAttribute('fill',color);t.setAttribute('font-size','11');t.setAttribute('text-anchor','end');t.setAttribute('opacity',op);t.textContent=svg.dataset.unit==='ms'?fmtMs(svg.dataset.last):svg.dataset.last;svg.appendChild(t);
+}
+function frame(svg,yFn,ticks,fmt){
+  svg.innerHTML='';
+  ticks.forEach(v=>{const y=yFn(v);const g=document.createElementNS('http://www.w3.org/2000/svg','line');g.setAttribute('x1',M.l);g.setAttribute('x2',W-M.r);g.setAttribute('y1',y);g.setAttribute('y2',y);g.setAttribute('stroke','#243450');g.setAttribute('stroke-width',1);svg.appendChild(g);const t=document.createElementNS('http://www.w3.org/2000/svg','text');t.setAttribute('x',M.l-6);t.setAttribute('y',y+4);t.setAttribute('fill','#5c6d80');t.setAttribute('font-size','10');t.setAttribute('text-anchor','end');t.textContent=fmt(v);svg.appendChild(t);});
+  LEVELS.forEach((c,i)=>{const t=document.createElementNS('http://www.w3.org/2000/svg','text');t.setAttribute('x',x(i,6));t.setAttribute('y',H-12);t.setAttribute('fill','#8fa3bd');t.setAttribute('font-size','10');t.setAttribute('text-anchor','middle');t.textContent='c'+c;svg.appendChild(t);});
+}
+function drawCharts(animate){
+  const paths=state.path==='both'?['health','auth']:[state.path];
+  // chart1: selected metric
+  const m=state.metric;const unit=m==='rps'?'':'ms';
+  const vals=[];paths.forEach(p=>rowsOf(p).forEach(r=>vals.push(r[m])));
+  const max=Math.max(...vals)*1.15;
+  const c1=$('#chart1');c1.dataset.unit=unit;
+  const yFn=v=>linY(v,0,max);
+  frame(c1,yFn,ticksLin(max),v=>m==='rps'?Math.round(v):fmtMs(v));
+  paths.forEach(p=>{const rs=rowsOf(p);const pts=rs.map((r,i)=>[x(LEVELS.indexOf(r.c),6),yFn(r[m])]);
+    const op=state.spot&&p==='health'&&paths.length>1?0.35:1;
+    c1.dataset.last=rs[rs.length-1][m];line(c1,pts,DATA[p].color,false,op,animate);});
+  $('#ch1Title').textContent=(m==='rps'?'吞吐 req/s':m==='p50'?'中位延迟 p50':'尾延迟 p95')+' vs 并发';
+  $('#leg1').innerHTML=paths.map(p=>`<span class="li"><span class="sw" style="border-color:${DATA[p].color}"></span>${DATA[p].label}</span>`).join('');
+  // chart2: p50 solid + p95 dashed, scale
+  const all=[];paths.forEach(p=>rowsOf(p).forEach(r=>{all.push(r.p50,r.p95);}));
+  const mx=Math.max(...all)*1.2,mn=Math.min(...all);
+  const c2=$('#chart2');c2.dataset.unit='ms';
+  const y2=state.scale==='log'?v=>logY(v,mn,mx):v=>linY(v,0,mx);
+  const ticks=state.scale==='log'?ticksLog(mx):ticksLin(mx);
+  frame(c2,y2,ticks,fmtMs);
+  paths.forEach(p=>{const rs=rowsOf(p);const op=state.spot&&p==='health'&&paths.length>1?0.35:1;
+    c2.dataset.last=rs[rs.length-1].p50;line(c2,rs.map(r=>[x(LEVELS.indexOf(r.c),6),y2(r.p50)]),DATA[p].color,false,op,animate);
+    c2.dataset.last=rs[rs.length-1].p95;line(c2,rs.map(r=>[x(LEVELS.indexOf(r.c),6),y2(r.p95)]),DATA[p].color,true,op*0.8,animate);});
+  $('#leg2').innerHTML=paths.map(p=>`<span class="li"><span class="sw" style="border-color:${DATA[p].color}"></span>${DATA[p].label} p50</span><span class="li"><span class="sw dash" style="border-color:${DATA[p].color}"></span>p95</span>`).join('');
+}
+/* steps */
+function buildSteps(){
+  const s=$('#steps');s.innerHTML='';
+  LEVELS.forEach((c,i)=>{const b=document.createElement('button');b.textContent='c='+c;b.className=i===state.concIdx?'on':'';b.onclick=()=>{state.concIdx=i;state.focus=null;$('#fConc').value=i;sync();};s.appendChild(b);});
+  const p=focusPath();const r=rowAt(p,state.concIdx)||rowsOf(p)[0];
+  let html=`<b style="color:${DATA[p].color}">${DATA[p].label} · c=${r.c}</b> — ${r.txt}`;
+  if(state.path==='both'){const o=p==='health'?'auth':'health';const or=rowAt(o,state.concIdx);if(or)html+=`<br><br><b style="color:${DATA[o].color}">${DATA[o].label} · c=${or.c}</b> — ${or.txt}`;}
+  $('#stepText').innerHTML=html;
+}
+function sync(animate){buildTable();buildInsp();drawCharts(animate);buildSteps();$('#fConcVal').textContent='c='+LEVELS[state.concIdx];}
+/* controls */
+$('#fPath').onchange=e=>{state.path=e.target.value;state.focus=null;sync();};
+$('#fMetric').onchange=e=>{state.metric=e.target.value;drawCharts(true);};
+$('#fScale').querySelectorAll('button').forEach(b=>b.onclick=()=>{state.scale=b.dataset.v;$('#fScale').querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));drawCharts(true);});
+$('#fConc').oninput=e=>{state.concIdx=+e.target.value;state.focus=null;sync();};
+$('#fCount').onchange=e=>{state.count=e.target.checked;buildTable();buildInsp();};
+$('#fSpot').onchange=e=>{state.spot=e.target.checked;drawCharts(false);};
+$('#btnReplay').onclick=()=>drawCharts(true);
+$('#btnReset').onclick=()=>{Object.assign(state,{path:'both',scale:'log',metric:'rps',concIdx:0,count:false,spot:true,focus:null});$('#fPath').value='both';$('#fMetric').value='rps';$('#fConc').value=0;$('#fCount').checked=false;$('#fSpot').checked=true;$('#fScale').querySelectorAll('button').forEach(x=>x.classList.toggle('on',x.dataset.v==='log'));sync(true);};
+$('#btnCsv').onclick=()=>{const paths=state.path==='both'?['health','auth']:[state.path];let csv='path,concurrency,req_s,p50_ms,p95_ms,err_pct,n\n';paths.forEach(p=>rowsOf(p).forEach(r=>csv+=`${p},${r.c},${r.rps},${r.p50},${r.p95},${r.err},${r.n}\n`));const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='loadtest.csv';a.click();};
+/* scrollspy + progress + reveal */
+const links=[...document.querySelectorAll('#nav a')];
+const secs=links.map(a=>document.querySelector(a.getAttribute('href')));
+function onScroll(){const st=scrollY;const h=document.documentElement.scrollHeight-innerHeight;$('#progress').style.width=(h>0?st/h*100:0)+'%';let cur=secs[0];secs.forEach(s=>{if(s&&s.offsetTop-140<=st)cur=s;});links.forEach(a=>a.classList.toggle('active',a.getAttribute('href')==='#'+(cur&&cur.id)));}
+addEventListener('scroll',onScroll,{passive:true});
+if('IntersectionObserver'in window){const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('on');io.unobserve(e.target);}}),{threshold:.06});document.querySelectorAll('.reveal').forEach(el=>io.observe(el));}else document.querySelectorAll('.reveal').forEach(el=>el.classList.add('on'));
+sync(true);onScroll();
+</script>
+</body>
+</html>

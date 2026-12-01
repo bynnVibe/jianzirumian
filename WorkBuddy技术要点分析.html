@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WorkBuddy · 技术要点分析</title>
+<style>
+:root{
+  --paper:#eef2f7; --card:#fbfdff; --ink:#152232; --ink2:#5c6d80;
+  --line:#d5dfe9; --accent:#0052d9; --accent2:#0077c8; --cyan:#00a4ff;
+  --gold:#a8763e; --green:#2f8f5b; --amber:#b98a2f; --red:#d54941;
+  --code-bg:#0d1b2e; --code-ink:#e6eef7; --nav:#0c1626;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{background:var(--paper);color:var(--ink);font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;line-height:1.75;font-size:15px}
+body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
+  background:
+    radial-gradient(760px 420px at 88% -8%, rgba(0,164,255,.10), transparent 60%),
+    radial-gradient(680px 460px at -10% 34%, rgba(0,82,217,.07), transparent 62%),
+    repeating-linear-gradient(0deg, rgba(21,34,50,.028) 0 1px, transparent 1px 34px),
+    repeating-linear-gradient(90deg, rgba(21,34,50,.028) 0 1px, transparent 1px 34px);}
+#progress{position:fixed;top:0;left:0;height:3px;width:0;background:linear-gradient(90deg,var(--accent),var(--cyan));z-index:60}
+/* ---------- 布局 ---------- */
+#sidebar{position:fixed;top:0;left:0;width:270px;height:100vh;overflow-y:auto;background:var(--nav);border-right:1px solid #1d3050;padding:22px 14px 40px;z-index:10}
+#sidebar h1{font-size:17px;color:#7fc4ff;letter-spacing:1px;margin-bottom:4px}
+#sidebar .sub{font-size:12px;color:#8fa3bd;margin-bottom:14px}
+#sidebar a{display:block;color:#b9c7d9;text-decoration:none;font-size:13px;padding:4px 8px;border-radius:6px;border-left:2px solid transparent;transition:.2s}
+#sidebar a.lv1{font-weight:600;color:#e6eef7;margin-top:10px}
+#sidebar a.lv2{padding-left:20px}
+#sidebar a:hover{background:#12233c;color:#7fc4ff}
+#sidebar a.active{border-left-color:var(--cyan);color:#7fc4ff;background:#12233c}
+#sidebar::-webkit-scrollbar{width:8px}
+#sidebar::-webkit-scrollbar-thumb{background:#27476b;border-radius:6px}
+main{margin-left:270px;padding:40px 48px 90px;max-width:1150px}
+#topbar{display:none;position:fixed;top:0;left:0;right:0;z-index:50;background:var(--nav);padding:10px 14px;align-items:center;gap:10px}
+#topbar b{color:#7fc4ff;font-size:14px;white-space:nowrap}
+#topbar select{flex:1;background:#12233c;color:#e6eef7;border:1px solid #27476b;border-radius:8px;padding:7px 8px;font-size:13px}
+@media(max-width:960px){#sidebar{display:none}main{margin-left:0;padding:70px 16px 60px}#topbar{display:flex}table.tbl{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch;white-space:nowrap}.tbl.wrap td:first-child{white-space:nowrap}.cmp{overflow-x:auto}}
+/* ---------- 标题 ---------- */
+h2.sec{font-size:26px;color:var(--accent);border-bottom:3px double var(--accent);padding-bottom:10px;margin:56px 0 22px;letter-spacing:1px}
+h3{font-size:20px;color:var(--accent2);margin:36px 0 14px;padding-left:12px;border-left:5px solid var(--accent2)}
+h4{font-size:16px;color:var(--ink);margin:24px 0 10px}
+h4::before{content:"◆ ";color:var(--cyan);font-size:12px}
+p{margin:8px 0}
+ul,ol{margin:8px 0 8px 24px}
+li{margin:4px 0}
+strong{color:var(--accent)}
+em{color:var(--accent2);font-style:normal;font-weight:600}
+code{background:#e8eef6;border:1px solid var(--line);border-radius:4px;padding:1px 5px;font-family:"SF Mono",Menlo,Consolas,monospace;font-size:12.5px;color:#0b57c2}
+a{color:var(--accent2)}
+/* ---------- 卡片/表格 ---------- */
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 22px;margin:14px 0;box-shadow:0 1px 3px rgba(20,40,80,.07);transition:transform .25s,box-shadow .25s}
+.card:hover{transform:translateY(-2px);box-shadow:0 6px 18px rgba(20,40,80,.10)}
+table.tbl{width:100%;border-collapse:collapse;margin:12px 0;font-size:13.5px;background:var(--card)}
+.tbl th{background:#e3ecf6;color:var(--ink);text-align:left;padding:8px 10px;border:1px solid var(--line);font-weight:600}
+.tbl td{padding:7px 10px;border:1px solid var(--line);vertical-align:top}
+.tbl tr:nth-child(even) td{background:#f5f9fd}
+.tbl tr:hover td{background:#eaf3fc}
+.tbl td:first-child{white-space:nowrap;font-weight:600;color:var(--accent2)}
+.tbl.wrap td:first-child{white-space:normal}
+/* ---------- 流程图 ---------- */
+.flow{display:flex;flex-direction:column;margin:14px 0}
+.fstep{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:8px;padding:9px 14px;font-size:13.5px;transition:.2s}
+.fstep:hover{border-left-color:var(--cyan);background:#f2f8ff}
+.fstep b{color:var(--accent2)}
+.fstep .who{display:inline-block;background:#e3ecf6;border-radius:4px;font-size:11px;padding:0 6px;margin-right:6px;color:var(--accent);font-weight:600}
+.farrow{text-align:center;color:var(--accent);font-size:15px;line-height:1.5;padding:1px 0;user-select:none;animation:pulse 2.6s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:.55}50%{opacity:1}}
+.farrow small{color:var(--ink2);font-size:11.5px;margin-left:6px}
+.hflow{display:flex;align-items:stretch;flex-wrap:wrap;gap:6px;margin:14px 0}
+.hflow .fstep{flex:1;min-width:130px;border-left:1px solid var(--line);border-top:4px solid var(--accent)}
+.harrow{align-self:center;color:var(--accent);font-size:17px;padding:0 2px}
+.fbranch{display:flex;gap:12px;flex-wrap:wrap;margin:6px 0}
+.fbranch .flow{flex:1;min-width:250px;background:#f1f6fc;border:1px dashed var(--line);border-radius:10px;padding:10px}
+.fbranch .flow .branch-title{font-size:12.5px;font-weight:700;color:var(--accent);text-align:center;margin-bottom:6px}
+.fstep.blue{border-left-color:var(--accent2)}
+.fstep.green{border-left-color:var(--green)}
+.fstep.gold{border-left-color:var(--gold)}
+.fstep.red{border-left-color:var(--red)}
+/* ---------- 架构图 ---------- */
+.arch{display:flex;flex-direction:column;gap:8px;margin:16px 0}
+.arch-layer{border:1px solid var(--line);border-radius:10px;padding:10px 14px;background:var(--card)}
+.arch-layer .layer-name{font-size:12px;font-weight:700;color:var(--accent);letter-spacing:2px;margin-bottom:6px}
+.arch-boxes{display:flex;flex-wrap:wrap;gap:8px}
+.abox{background:#f1f6fc;border:1px solid var(--line);border-radius:8px;padding:6px 12px;font-size:12.5px;flex:1;min-width:120px;text-align:center;transition:.2s}
+.abox:hover{border-color:var(--cyan);background:#eaf5ff}
+.abox b{display:block;color:var(--accent2);font-size:13px}
+.abox small{color:var(--ink2);font-size:11px}
+.abox.hl{background:#e3ecff;border-color:#b9cdf5}
+/* ---------- 提示块 ---------- */
+.note{background:#e8f1fb;border-left:4px solid var(--accent2);border-radius:0 8px 8px 0;padding:10px 16px;margin:12px 0;font-size:13.5px}
+.impact{background:#fdf3e3;border-left:4px solid var(--amber);border-radius:0 8px 8px 0;padding:10px 16px;margin:12px 0;font-size:13.5px}
+.impact::before{content:"⚠ 如果没有这一层 · ";font-weight:700;color:var(--amber)}
+.good{background:#edf4ee;border-left:4px solid var(--green);border-radius:0 8px 8px 0;padding:10px 16px;margin:12px 0;font-size:13.5px}
+/* ---------- 代码 ---------- */
+pre.code{background:var(--code-bg);color:var(--code-ink);border-radius:10px;padding:14px 18px;overflow-x:auto;font-family:"SF Mono",Menlo,Consolas,monospace;font-size:12.5px;line-height:1.65;margin:12px 0}
+pre.code .c{color:#7d93ad}
+pre.code .k{color:#7fc4ff}
+pre.code .s{color:#9fd39f}
+/* ---------- 对比/标签 ---------- */
+.cmp{border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:14px 0}
+.cmp .cmp-head{background:#e3ecf6;padding:8px 16px;font-weight:700;color:var(--accent);font-size:14px}
+.cmp table{margin:0;border:none}
+.tag{display:inline-block;background:#e3ecf6;color:var(--accent);border-radius:20px;font-size:11.5px;padding:1px 10px;margin:2px 3px 2px 0;font-weight:600}
+.tag.b{background:#e0f0ff;color:var(--accent2)}
+.tag.g{background:#e5efe6;color:var(--green)}
+.tag.r{background:#f5e3e0;color:var(--red)}
+.tag.a{background:#fdf3e3;color:var(--amber)}
+.src{display:inline-block;border-radius:4px;font-size:10.5px;padding:0 6px;margin-left:6px;font-weight:700;vertical-align:1px;letter-spacing:.5px}
+.src.o{background:#e3ecff;color:#0b57c2;border:1px solid #b9cdf5}
+.src.t{background:#dff6ff;color:#0077c8;border:1px solid #a8e2fb}
+.src.x{background:#fdf3e3;color:#96702a;border:1px solid #ecd9ae}
+.src.l{background:#e5efe6;color:#2f8f5b;border:1px solid #bcd9c6}
+.src.n{background:#eef1f4;color:#7a8a99;border:1px solid #d5dfe9}
+.st{font-weight:700}
+.st.ok{color:var(--green)} .st.part{color:var(--amber)} .st.no{color:var(--red)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:800px){.grid2{grid-template-columns:1fr}}
+.kpi{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}
+.kpi .k{flex:1;min-width:140px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;text-align:center;transition:.2s}
+.kpi .k:hover{border-color:var(--cyan);transform:translateY(-2px)}
+.kpi .k b{display:block;font-size:20px;color:var(--accent)}
+.kpi .k span{font-size:12px;color:var(--ink2)}
+.cover{background:linear-gradient(135deg,#0c1626 0%,#0d2b52 55%,#0052d9 130%);border:1px solid #1d3050;border-radius:16px;padding:34px 36px;margin-bottom:26px;color:#e6eef7;position:relative;overflow:hidden}
+.cover::after{content:"";position:absolute;right:-60px;top:-60px;width:260px;height:260px;border-radius:50%;background:radial-gradient(circle,rgba(0,164,255,.35),transparent 70%)}
+.cover h1{font-size:32px;color:#fff;letter-spacing:2px}
+.cover .subtitle{color:#b9c7d9;margin-top:8px;font-size:14px}
+.cover .meta{margin-top:16px;font-size:12.5px;color:#8fa3bd;position:relative;z-index:1}
+.cover .seal{position:absolute;right:30px;bottom:26px;width:64px;height:64px;border-radius:12px;background:rgba(0,164,255,.16);border:2px solid rgba(127,196,255,.65);color:#7fc4ff;display:grid;place-items:center;font-weight:800;font-size:22px;letter-spacing:1px;transform:rotate(6deg)}
+#backtop{position:fixed;right:26px;bottom:30px;width:42px;height:42px;border-radius:50%;background:var(--accent);color:#fff;border:none;font-size:18px;cursor:pointer;box-shadow:0 2px 8px rgba(0,40,120,.35);display:none;z-index:20}
+.formula{background:#f1f6fc;border:1px dashed var(--accent2);border-radius:8px;padding:10px 16px;font-family:Menlo,Consolas,monospace;font-size:13px;margin:10px 0;overflow-x:auto}
+.reveal{opacity:0;transform:translateY(16px);transition:opacity .6s ease,transform .6s ease}
+.reveal.on{opacity:1;transform:none}
+@media print{#sidebar,#topbar,#progress,#backtop{display:none!important}main{margin:0;padding:20px;max-width:none}body{background:#fff}body::before{display:none}.cover{background:#fff;color:#000;border:1px solid #ccc}.cover h1{color:#000}.cover .subtitle,.cover .meta{color:#444}.reveal{opacity:1!important;transform:none!important}}
+</style>
+</head>
+<body>
+<div id="progress"></div>
+<div id="topbar"><b>WorkBuddy 技术要点</b><select id="mnav" aria-label="章节导航"></select></div>
+
+<nav id="sidebar">
+  <h1>WorkBuddy</h1>
+  <div class="sub">技术要点分析 · 桌面 AI Agent 工作台 · 对照「见字如面」章节骨架</div>
+  <a class="lv1" href="#s0">0 · 导读与全景</a>
+  <a class="lv1" href="#s1">1 · 项目框架与架构</a>
+  <a class="lv2" href="#s1-1">1.1 系统整体架构</a>
+  <a class="lv2" href="#s1-2">1.2 功能模块地图</a>
+  <a class="lv2" href="#s1-3">1.3 一条任务的完整旅程</a>
+  <a class="lv2" href="#s1-4">1.4 分场景数据流图</a>
+  <a class="lv2" href="#s1-5">1.5 横向对比与影响分析</a>
+  <a class="lv1" href="#s2">2 · Agent 大脑</a>
+  <a class="lv2" href="#s2-1">2.1 Prompt 与规则分层</a>
+  <a class="lv2" href="#s2-2">2.2 记忆模块设计</a>
+  <a class="lv2" href="#s2-3">2.3 上下文工程</a>
+  <a class="lv2" href="#s2-4">2.4 意图识别与模式澄清</a>
+  <a class="lv2" href="#s2-5">2.5 运行时 Runtime</a>
+  <a class="lv2" href="#s2-6">2.6 Sub-agent 与专家团 ★</a>
+  <a class="lv1" href="#s3">3 · Agent 知识</a>
+  <a class="lv2" href="#s3-1">3.1 RAG 口径与替代</a>
+  <a class="lv2" href="#s3-2">3.2 知识编译：不涉及</a>
+  <a class="lv2" href="#s3-3">3.3 深度研究 ★</a>
+  <a class="lv1" href="#s4">4 · Agent 工具</a>
+  <a class="lv2" href="#s4-1">4.1 Function Calling</a>
+  <a class="lv2" href="#s4-2">4.2 Skills 技能体系</a>
+  <a class="lv2" href="#s4-3">4.3 CLI 与沙箱</a>
+  <a class="lv2" href="#s4-4">4.4 Connector 与 MCP ★</a>
+  <a class="lv2" href="#s4-5">4.5 Office 产物与验收 ★</a>
+  <a class="lv2" href="#s4-6">4.6 IM 远程与自动化 ★</a>
+  <a class="lv2" href="#s4-7">4.7 Plugin 能力打包 ★</a>
+  <a class="lv1" href="#s5">5 · Agent 工程化</a>
+  <a class="lv2" href="#s5-1">5.1 模型接入与路由</a>
+  <a class="lv2" href="#s5-2">5.2 评估与可观测性</a>
+  <a class="lv2" href="#s5-3">5.3 安全防护</a>
+  <a class="lv2" href="#s5-4">5.4 部署运维与企业形态</a>
+  <a class="lv1" href="#s6">6 · 总对比与下一步方向</a>
+  <a class="lv2" href="#s6-1">6.1 能力矩阵总览</a>
+  <a class="lv2" href="#s6-2">6.2 定位差异</a>
+  <a class="lv2" href="#s6-3">6.3 下一步方向</a>
+  <a class="lv2" href="#s6-4">6.4 一句话总结</a>
+  <a class="lv1" href="#sA">附录 · 来源与口径</a>
+</nav>
+
+<main>
+
+<div class="cover">
+  <h1>WorkBuddy · 技术要点分析</h1>
+  <div class="subtitle">腾讯「桌面 AI 同事」—— 以 Harness 工程把国产模型做成可验收的办公执行体</div>
+  <div class="meta">
+    分析对象：WorkBuddy（腾讯云 CodeBuddy 团队桌面 AI Agent 工作台）<br>
+    章节骨架：镜像 <code>项目技术要点分析.html</code>（0 导读 → 1 架构 → 2 大脑 → 3 知识 → 4 工具 → 5 工程化 → 6 总对比），
+    <strong style="color:#7fc4ff">★</strong> 标记为「WorkBuddy 有、见字如面不涉及」的增补节。<br>
+    事实口径：五类来源标签 <span class="src o">官方</span><span class="src t">团队</span><span class="src x">三方</span><span class="src l">本机</span><span class="src n">未查到</span>
+    × 三态 <span class="st ok">✅已实现</span> <span class="st part">⚠️部分/ opaque</span> <span class="st no">❌缺口/不涉及</span>；冲突数字不采信。<br>
+    对照对象：见字如面（本仓库）、Claude Code、OpenClaw、Codex。
+  </div>
+  <div class="seal">WB</div>
+</div>
+
+<!-- ============================================================ -->
+<h2 class="sec" id="s0">0 · 导读与全景</h2>
+
+<div class="card reveal">
+<p>WorkBuddy 表面是「一句话下达任务、交付文档/表格/PPT」的办公工具，实质是一套<em>桌面 Agent Runtime + Harness 控制系统</em>：
+模型只承担理解/规划/推理/生成，产品侧承担<strong>上下文组织、工具调用、文件操作、权限控制、任务管理与交付验收</strong>。
+其团队复盘给出的抽象是：<span class="formula">输出 = 模型(系统提示词 + 工具 + 会话历史 + 其他上下文 + 用户指令)</span>
+模型无状态、知识有截止日，两条约束决定了上层全部工程的存在理由。<span class="src t">团队</span></p>
+<div class="kpi">
+  <div class="k"><b>6 层</b><span>产品逻辑架构（入口→上下文→编排→执行→交付→治理）</span></div>
+  <div class="k"><b>5 层</b><span>Harness：环境/引导/反馈/编排/迭代</span></div>
+  <div class="k"><b>3 模式</b><span>Ask 只读 · Plan 先审 · Craft 执行</span></div>
+  <div class="k"><b>5×5</b><span>记忆五类型 × 作用域五层</span></div>
+  <div class="k"><b>4 资产</b><span>Tool · Skill · Connector/MCP · Plugin</span></div>
+  <div class="k"><b>3 形态</b><span>企业版 SaaS / 专有云 / 私有化</span></div>
+</div>
+</div>
+
+<table class="tbl">
+<tr><th>层</th><th>技术选型（公开口径）</th><th>来源</th></tr>
+<tr><td>客户端</td><td>Windows / Mac 桌面工作台；日常办公 / 代码开发双模式；侧边栏 + 对话区 + 结果区三栏</td><td><span class="src o">官方</span></td></tr>
+<tr><td>本地持久化</td><td><code>~/.workbuddy/workbuddy.db</code>（SQLite，含 <code>.workbuddy-sqlite-migrations</code> 迁移目录）；任务/会话/状态底座</td><td><span class="src l">本机</span><span class="src x">三方</span></td></tr>
+<tr><td>记忆/人格</td><td>Markdown 文件族：<code>USER.md / SOUL.md / IDENTITY.md / BOOTSTRAP.md</code>、用户级 <code>memory/&lt;uid&gt;_memory.md</code>(+.bak)、Workspace <code>.workbuddy/memory/YYYY-MM-DD.md</code> 日志</td><td><span class="src l">本机</span></td></tr>
+<tr><td>审计/产物</td><td><code>audit-log/YYYY-MM-DD.jsonl</code> 按日审计；<code>artifact-index/&lt;uuid&gt;.json</code> 产物索引</td><td><span class="src l">本机</span></td></tr>
+<tr><td>执行环境</td><td>本地文件/Shell（沙箱约束）+ 浏览器自动化（本机见 Playwright driver 复用标记、<code>editor-sdk-sandbox-ws</code>）</td><td><span class="src l">本机</span><span class="src x">三方</span></td></tr>
+<tr><td>模型</td><td>内置模型 + 第三方模型（API Key 存本地、输入转发第三方）；自动模式按任务选模；编排层多模型路由</td><td><span class="src x">三方</span><span class="src t">团队</span></td></tr>
+<tr><td>外部能力</td><td>Connector（QQ 邮箱/乐享/腾讯文档/TAPD/微云/自定义）+ MCP + Skill 市场 + Plugin 打包</td><td><span class="src x">三方</span><span class="src t">团队</span></td></tr>
+<tr><td>云端</td><td>账号级记忆与授权托管（跨设备）；企业版三形态；CodeBuddy CloudAgent 云端托管 Harness</td><td><span class="src x">三方</span></td></tr>
+</table>
+
+<div class="note reveal">来源标签：<span class="src o">官方</span> workbuddy.ai 官方文档；<span class="src t">团队</span> WorkBuddy 策略产品经理 Anne《万字复盘：从模型到可用 Agent，WorkBuddy 的 Harness 工程是怎么做的》（Founder Park / 智源社区转载，2026-07）；<span class="src x">三方</span> 博客园天戈朱《运行逻辑解读》、腾讯云开发者社区等（其中 150+ 专家 / 10000+ 技能 / 2000 万月活等运营数字仅为三方宣称，不作官方口径）；<span class="src l">本机</span> 本機 <code>~/.workbuddy</code> 与项目 Workspace <code>.workbuddy/</code> 实测；<span class="src n">未查到</span> 公开资料未披露。★ 节为 WorkBuddy 独有、见字如面不涉及的增补章节。</div>
+
+<!-- ============================================================ -->
+<h2 class="sec" id="s1">1 · 项目框架与架构</h2>
+
+<h3 id="s1-1">1.1 系统整体架构</h3>
+
+<h4>混合架构：本地桌面执行 + 云端模型推理 + 外部系统连接</h4>
+<p>文件读写与工作空间主要在本地；模型推理走内置或第三方服务；外部业务数据由 Connector 按授权访问；对外写操作需用户明确确认。
+<strong>「支持本地文件操作」≠「数据永远不离开电脑」</strong>——自定义模型场景输入会转发第三方。<span class="src x">三方</span></p>
+
+<h4>六层产品逻辑架构</h4>
+<div class="arch">
+  <div class="arch-layer"><div class="layer-name">① 任务入口</div>
+    <div class="arch-boxes"><div class="abox"><b>桌面输入</b><small>@文件 / 技能 / 模式 / 模型</small></div><div class="abox"><b>文件·截图</b><small>PDF/Word/Excel/CSV/PPT/图片/压缩包/代码</small></div><div class="abox"><b>IM 远程</b><small>微信/企微/QQ/钉钉/飞书/Slack/TG</small></div><div class="abox"><b>自动化定时</b><small>工作空间+提示词+模型+Skill+规则</small></div></div></div>
+  <div class="arch-layer"><div class="layer-name">② 任务与上下文</div>
+    <div class="arch-boxes"><div class="abox hl"><b>Task / Session</b><small>状态机 + 会话上下文</small></div><div class="abox hl"><b>Workspace</b><small>文件边界 = 效率 + 安全</small></div><div class="abox"><b>Project</b><small>团队规则/连接器/专家/技能自动注入</small></div><div class="abox"><b>Memory</b><small>云端账号 / 用户 / Workspace 三层</small></div></div></div>
+  <div class="arch-layer"><div class="layer-name">③ Agent 编排与推理</div>
+    <div class="arch-boxes"><div class="abox"><b>意图路由</b><small>Ask/Plan/Craft + 能力发现</small></div><div class="abox"><b>规划 Todo</b><small>结构化清单持续更新</small></div><div class="abox"><b>ReAct 循环</b><small>判断—行动—观察</small></div><div class="abox"><b>多模型路由</b><small>自动选模 + 场景指定</small></div><div class="abox hl"><b>Sub-agent / 专家团</b><small>隔离上下文并行</small></div></div></div>
+  <div class="arch-layer"><div class="layer-name">④ 执行能力</div>
+    <div class="arch-boxes"><div class="abox"><b>内置 Tool</b><small>文件 / Shell / 浏览器 / Office</small></div><div class="abox"><b>Skills</b><small>SKILL.md + 脚本 + 验收标准</small></div><div class="abox"><b>Connector / MCP</b><small>邮箱/文档/知识库/金融终端</small></div><div class="abox"><b>Plugin</b><small>MCP+Skill+Rules+Hooks 打包</small></div></div></div>
+  <div class="arch-layer"><div class="layer-name">⑤ 数据与交付</div>
+    <div class="arch-boxes"><div class="abox hl"><b>结果区</b><small>产物 / 全部文件 / 变更 / 预览</small></div><div class="abox"><b>artifact-index</b><small>产物索引 JSON（本机实测）</small></div><div class="abox"><b>分享·归档</b><small>上传云端 / 保留源文件</small></div></div></div>
+  <div class="arch-layer"><div class="layer-name">⑥ 横向治理（贯穿全程）</div>
+    <div class="arch-boxes"><div class="abox"><b>权限两模式</b><small>默认 / 完全访问</small></div><div class="abox"><b>Approval Gate</b><small>高危二次确认</small></div><div class="abox"><b>沙箱 + 安全删除</b><small>命令约束 / 回收站</small></div><div class="abox"><b>audit-log</b><small>按日 jsonl 留痕（本机实测）</small></div></div></div>
+</div>
+
+<h4>五层 Harness（构建者视角，团队复盘口径）</h4>
+<table class="tbl">
+<tr><th>层</th><th>职责</th><th>WorkBuddy 落地</th></tr>
+<tr><td>运行环境层</td><td>Agent 在哪里执行</td><td>文件系统 / Shell / Sandbox / Browser / MCP / 权限边界 / Allowlist·denylist</td></tr>
+<tr><td>引导层（前馈）</td><td>行动前掌握什么，提高首次正确率</td><td>项目概况与目录层级、环境上下文（OS/Shell/时区/语言）、规则文件、工具使用规则、Prompt Cache 稳定前缀</td></tr>
+<tr><td>反馈层</td><td>行动后如何获知错误并自我纠正</td><td>可纠正错误信息、编辑前时间戳校验、lint/测试左移、audit log 回放</td></tr>
+<tr><td>编排层</td><td>多能力如何组织</td><td>渐进式加载、意图路由、多模型路由、Teams 多 Agent、并行工具调用</td></tr>
+<tr><td>迭代层</td><td>Harness 自身持续调整</td><td>随模型能力与问题发现迭代规则/约束（复盘列举一年内多次迭代）</td></tr>
+</table>
+<div class="good">设计原理：前馈提高「第一次就做对」的概率，反馈让问题在进入人工审查前先自我纠正；<strong>能用计算型信号（linter/类型检查/单测）解决的优先确定性程序，语义判断才交给审查 Agent</strong>，并按风险把昂贵检查后移。<span class="src t">团队</span></div>
+
+<h3 id="s1-2">1.2 功能模块地图</h3>
+<table class="tbl">
+<tr><th>模块</th><th>产品形态</th><th>本机落点（实测）</th></tr>
+<tr><td>任务管理</td><td>侧边栏任务/空间列表、搜索、状态筛选、并行多任务切换</td><td><code>workbuddy.db</code> + 迁移目录</td></tr>
+<tr><td>助理 / IM</td><td>「助理」入口，IM 远程触发桌面执行</td><td>—</td></tr>
+<tr><td>专家·技能·连接器</td><td>三资产市场与管理入口</td><td><code>.skill-list-cache.json</code>、<code>.connectors-marketplace.meta.json</code></td></tr>
+<tr><td>自动化</td><td>定时任务配置（工作空间/提示词/模型/Skill/定时规则）</td><td>—</td></tr>
+<tr><td>对话区</td><td>@ 引用文件、/ 调用技能、模型选择、工作空间与默认权限设置</td><td><code>agent-cli-prompt-vars</code></td></tr>
+<tr><td>结果区</td><td>产物 / 全部文件 / 变更 / 预览四视图，先验收再接受</td><td><code>artifact-index/*.json</code>、<code>blobs/</code></td></tr>
+<tr><td>人格与记忆</td><td>用户可维护的长期规则与画像</td><td><code>USER/SOUL/IDENTITY/BOOTSTRAP.md</code>、<code>memory/*_memory.md(.bak)</code></td></tr>
+<tr><td>审计</td><td>动作留痕、可追溯</td><td><code>audit-log/YYYY-MM-DD.jsonl</code></td></tr>
+</table>
+
+<h3 id="s1-3">1.3 案例：一条任务的完整旅程</h3>
+<p>以「根据这份销售数据，生成带图表的经营分析报告并输出 PPT」为例：<span class="src x">三方</span><span class="src o">官方</span></p>
+<div class="flow">
+  <div class="fstep"><span class="who">用户</span>提交需求 + 数据文件，选择工作空间与默认权限（@文件 / 技能 / 模型可选）</div><div class="farrow">↓</div>
+  <div class="fstep"><span class="who">产品</span>创建 Task 与 Workspace，注入 Project 规则 / 相关 Memory / 适用 Skill</div><div class="farrow">↓</div>
+  <div class="fstep"><span class="who">Agent</span>读取文件、识别表头、检查数据质量；<b>先查 Workspace 已有资料</b>避免重复劳动</div><div class="farrow">↓</div>
+  <div class="fstep"><span class="who">Agent</span>规划结构化 Todo：清洗 → 分析 → 图表 → 结论 → PPT，推进中持续更新状态</div><div class="farrow">↓</div>
+  <div class="fstep"><span class="who">执行层</span>ReAct 循环调用数据分析 Skill / 本地文件工具 / 图表工具；验权 + 审批 + 审计在模型外执行</div><div class="farrow">↓</div>
+  <div class="fstep"><span class="who">执行层</span>生成 Excel / 图表 / Word / PPT，写入 artifact-index，结果区展示产物与文件变更</div><div class="farrow">↓</div>
+  <div class="fstep"><span class="who">用户</span>验收：追问「补一页竞品分析」「图表改柱状图」「导出 PDF 保留源文件」→ 回到规划继续迭代</div><div class="farrow">↓</div>
+  <div class="fstep green"><span class="who">产品</span>分享 / 上传云端 / 归档；任务收尾提取候选记忆（去重/冲突/作用域判定）</div>
+</div>
+<div class="impact">Workspace 边界：Agent 将在整盘误读误改误删，官方建议独立目录 + 优先处理副本；结果验收区：产物不可检查即不可信，「交付」退化为「回复」。</div>
+
+<h3 id="s1-4">1.4 分场景数据流图</h3>
+<div class="fbranch">
+  <div class="flow"><div class="branch-title">深度研究（Sub-agent 并行）<span class="src t">团队</span></div>
+    <div class="fstep blue">检查 Workspace 已有资料/规则</div><div class="farrow">↓</div>
+    <div class="fstep blue">读 Memory + 调研 Skill（一手资料优先、记录来源、区分观点与推论）</div><div class="farrow">↓</div>
+    <div class="fstep blue">主 Agent 分配 Sub-agent：统一输出格式、<b>只给各自所需上下文</b></div><div class="farrow">↓</div>
+    <div class="fstep blue">汇总去重、识别冲突、补齐缺口 → 带引用大纲 + 保存任务状态</div>
+  </div>
+  <div class="flow"><div class="branch-title">IM 远程 + 定时自动化 <span class="src x">三方</span></div>
+    <div class="fstep gold">手机 IM 发指令 / Cron 到点触发</div><div class="farrow">↓</div>
+    <div class="fstep gold">桌面端接收执行（<b>电脑需开机且运行中</b>）</div><div class="farrow">↓</div>
+    <div class="fstep gold">结果保存指定目录 / 回传 IM</div>
+  </div>
+</div>
+<div class="fbranch">
+  <div class="flow"><div class="branch-title">批量文件处理 <span class="src o">官方</span></div>
+    <div class="fstep green">授权独立目录 → 扫描识别（图片按日期等）</div><div class="farrow">↓</div>
+    <div class="fstep green">重命名 / 转换 / 整理；删除走安全删除·回收站</div><div class="farrow">↓</div>
+    <div class="fstep green">变更视图核对后接受</div>
+  </div>
+  <div class="flow"><div class="branch-title">金融投研（Connector 重场景）<span class="src x">三方</span></div>
+    <div class="fstep">Wind 连接器取净值/持仓 → 基金研究专家算 Alpha/Beta/Sharpe</div><div class="farrow">↓</div>
+    <div class="fstep">调仓分析（日频净值 × 行业指数相关系数）→ Word 投研报告分章排版</div>
+  </div>
+</div>
+
+<h3 id="s1-5">1.5 横向对比与影响分析（架构层）</h3>
+<table class="tbl wrap">
+<tr><th>维度</th><th>WorkBuddy</th><th>见字如面</th><th>Claude Code / OpenClaw / Codex</th></tr>
+<tr><td>形态</td><td>桌面单用户 Runtime + 云账号托管</td><td>多用户 Web SaaS（FastAPI+Vue3）</td><td>终端 / 自托管 Gateway / 终端+云</td></tr>
+<tr><td>状态底座</td><td>本地 SQLite + Markdown 文件族</td><td>服务端 SQLite(WAL)+Redis+FAISS+MD</td><td>本地文件 / JSONL / 服务端</td></tr>
+<tr><td>执行位置</td><td>用户本机（授权目录）</td><td>服务器 + sandbox_worker</td><td>本机 / 自托管 / OS 沙箱</td></tr>
+<tr><td>交付界面</td><td>结果区四视图验收 ★</td><td>聊天引用 + 文档预览</td><td>终端 diff / 消息 / PR</td></tr>
+<tr><td>治理重心</td><td>本机权限 + 审批 + 审计</td><td>多租户隔离 + 网关收口 + 评测门禁</td><td>OS 沙箱 / Hooks / 渠道治理</td></tr>
+</table>
+<div class="note">架构层结论：WorkBuddy 把「Agent 放进真实办公环境」作为第一命题，因此 <strong>Workspace 边界、结果验收、IM 远程、自动化</strong> 是它的架构重心；见字如面把「多用户可信问答」作为第一命题，重心在 <strong>网关收口、RAG 底座、评测闭环、租户隔离</strong>。两者互补而非替代。</div>
+
+<!-- ============================================================ -->
+<h2 class="sec" id="s2">2 · Agent 大脑</h2>
+
+<h3 id="s2-1">2.1 Prompt 与规则分层设计</h3>
+<h4>System Prompt：稳定工作契约，只引导不强制</h4>
+<pre class="code"><span class="c"># 团队复盘给出的契约示例</span>
+你是 WorkBuddy。你可以使用文件、Shell、浏览器和已连接的业务工具完成任务。
+修改前先读取现状；修改后用可观察的方式验证。
+发送、发布、删除或其他不可轻易撤销的操作，执行前确认用户授权。</pre>
+<p>包含六要素：角色与目标 / 能力地图 / 工作原则（先理解再执行、长任务先拆、修改后测试、不确定不猜）/ 安全与权限边界 / 交互风格 / 当前环境（OS、Shell、时间、工作目录）。<strong>权限校验、Sandbox、Approval Gate、审计仍由模型外部系统执行</strong>——System Prompt 只能引导，不能强制。<span class="src t">团队</span></p>
+<h4>四层信息分层（不该让 System Prompt 承载所有信息）</h4>
+<table class="tbl">
+<tr><th>层</th><th>载体</th><th>内容</th></tr>
+<tr><td>全局角色与安全</td><td>System Prompt</td><td>所有任务适用的工作契约</td></tr>
+<tr><td>项目规范</td><td>Workspace 规则文件 <code>WORKBUDDY.md / AGENTS.md</code></td><td>目录约定、保存位置、格式命名、团队标准</td></tr>
+<tr><td>一类任务的做法</td><td>Skill（SKILL.md）</td><td>步骤、约束、脚本、验收标准、失败分支</td></tr>
+<tr><td>动态上下文</td><td>按需追加</td><td>当前请求、进度、时间、工具结果、新加载 Skill</td></tr>
+</table>
+<h4>人格四文件（本机实测，OpenClaw 式 bootstrap 约定）</h4>
+<p><code>~/.workbuddy/</code> 下实测存在 <code>BOOTSTRAP.md</code>（首谈确立人格）、<code>IDENTITY.md</code>（名字/气质/签名 emoji）、<code>SOUL.md</code>（"You're not a chatbot. You're becoming someone."）、<code>USER.md</code>（"learning about a person, not building a dossier"），均带 frontmatter <code>read_when</code> 声明读取时机。<span class="src l">本机</span>
+这与 OpenClaw 的 SOUL·USER·IDENTITY 文件记忆同源，说明其人格层沿用开源个人助手约定；<em>显式规则比自动摘要 Memory 更可控</em>。<span class="src x">三方</span></p>
+<p>专家（Expert）= <strong>角色定位 + 方法论 + 工具链</strong>，不是换口吻的提示词；专家团 = 多专家协作（团长拆解、成员并行、整合交付）。内置 150+ 专家、12 大行业为三方宣称。<span class="src x">三方</span></p>
+
+<h3 id="s2-2">2.2 记忆模块设计</h3>
+<h4>三类内容 × 准入判断</h4>
+<p>聊天历史（发生过、可作 RAG 检索源）≠ Workspace 工作记忆（项目进度）≠ 长期 Memory（发任务前默认代入、影响结果走向）。
+<strong>Memory 系统的核心是一次准入判断：哪些历史信息有资格继续影响未来任务</strong>。<span class="src t">团队</span></p>
+<h4>五类长期记忆（存什么）</h4>
+<table class="tbl">
+<tr><th>类型</th><th>存什么</th><th>作用边界</th></tr>
+<tr><td>稳定事实</td><td>去情境化事实、长期偏好、已确认默认假设</td><td>可作后续默认前提（Semantic）</td></tr>
+<tr><td>用户知识背景</td><td>专业背景、熟悉领域</td><td>调节解释深度与术语密度，不改变事实结论</td></tr>
+<tr><td>行为信号</td><td>多次真实交互观察到的稳定模式</td><td>比显式偏好更谨慎，需多次稳定 + 可查看纠正</td></tr>
+<tr><td>表达偏好</td><td>「怎么说」的稳定偏好</td><td>只影响表达（Style），不影响「事实是什么」</td></tr>
+<tr><td>会话延续信息</td><td>仍有价值的目标/决策/进度/未完成项</td><td>帮助延续讨论与任务</td></tr>
+</table>
+<div class="good">关键决策：<strong>程序性记忆（Procedural）不进长期记忆</strong>。"遇到调试先重启服务" 这类做事方法一旦注入会隐性改写 Agent 行为、局部经验误升通用策略、缺少版本/评测/审批/回滚。
+WorkBuddy 的取舍：用户事实与历史状态 → Memory；经过验证的工作方法 → <strong>Skill（可版本化、可评审、可测试、可回滚、按需加载）</strong>。这与见字如面「偏好留记忆层、主题知识走 wiki」的分层决策同构。<span class="src t">团队</span></div>
+<h4>作用域五层（在哪里生效）与注入时机</h4>
+<table class="tbl">
+<tr><th>层级</th><th>例子</th><th>典型失效方式</th></tr>
+<tr><td>当前轮临时</td><td>刚选中的代码、本次上传文件</td><td>任务结束即失效</td></tr>
+<tr><td>会话 / Thread</td><td>做到哪一步、哪些工具已调用</td><td>Thread 结束归档</td></tr>
+<tr><td>项目 / Workspace</td><td>架构约定、活跃计划、已有决策</td><td>决策被替换或切换项目</td></tr>
+<tr><td>用户级</td><td>长期表达偏好、职业背景</td><td>用户修改/撤销/时间降权</td></tr>
+<tr><td>团队 / 组织</td><td>团队流程、术语、组织边界</td><td>权限变更、制度更新</td></tr>
+</table>
+<p>作用范围越大、晋升门槛越高。注入分阶段：冷启动只注入少量高置信摘要 → 请求理解时按 query 激活候选 memory cards（保留来源与置信，不当确定前提）→ 执行中回查原始会话/文件 → 收尾提取候选并去重/冲突检查/作用域判定。成熟 Memory 需支持写入、来源查看、纠正、冲突替换、时间衰减、降权、删除、回滚、临时停用。<span class="src t">团队</span></p>
+<h4>本机实测载体（四层各司其职）</h4>
+<table class="tbl">
+<tr><th>层</th><th>载体（本机实测）</th><th>实测细节</th></tr>
+<tr><td>云端账号</td><td>跨设备画像与授权托管</td><td>底层存储/提炼逻辑对用户不可见 <span class="st part">⚠️</span><span class="src x">三方</span></td></tr>
+<tr><td>用户级</td><td><code>~/.workbuddy/memory/&lt;uid&gt;_memory.md</code></td><td>含 <code>Last updated / Version</code> 头与 RAW_JSON 嵌入块，且存在 <code>.bak</code> 备份 → 版本化/回滚落地 <span class="src l">本机</span></td></tr>
+<tr><td>Workspace</td><td><code>&lt;Workspace&gt;/.workbuddy/memory/YYYY-MM-DD.md</code></td><td>本项目实测两篇工作日志：产出/关键决策/口径纠正，项目上下文不混入他项 <span class="src l">本机</span></td></tr>
+<tr><td>Task/Session</td><td><code>workbuddy.db</code></td><td>任务/会话/状态/历史底座，≠ 长期 Memory <span class="src l">本机</span></td></tr>
+</table>
+<div class="cmp"><div class="cmp-head">横向对比 · 记忆</div>
+<table class="tbl wrap">
+<tr><th>系统</th><th>记忆形态</th><th>差异点</th></tr>
+<tr><td>WorkBuddy</td><td>五类型×五作用域 + 准入判断 + 程序性→Skill</td><td>云端跨设备层 opaque；本机 Markdown 可纠正可回滚</td></tr>
+<tr><td>见字如面</td><td>五层 Markdown（Managed/User/Project/Local/Auto）+ 双通道抽取</td><td>显式指令确定性旁路保落库；多租户服务端存储</td></tr>
+<tr><td>Claude Code</td><td>CLAUDE.md 四层 + auto memory 四类型</td><td>无团队/组织层产品化</td></tr>
+<tr><td>OpenClaw</td><td>SOUL·USER·MEMORY 文件 + 日志</td><td>WorkBuddy 人格四文件与其同源</td></tr>
+</table></div>
+
+<h3 id="s2-3">2.3 上下文工程</h3>
+<h4>五类动作（Context Engineering 定义）</h4>
+<p>「在一次模型决策前，设计哪些信息进入上下文、以什么形式、放在什么位置、何时更新或移出」。五动作：<strong>写入 Write</strong>（目标/规则/环境显式写进，别让模型猜）、<strong>选择 Select</strong>（在手候选只挑当前步需要的）、<strong>检索 Retrieve</strong>（不在手的从历史/资料库/工具目录按需捞）、<strong>压缩 Compress</strong>（长内容外置文件只留结论与证据位置）、<strong>隔离 Isolate</strong>（Sub-agent 处理旁支只带回结果）。<span class="src t">团队</span></p>
+<h4>Prompt Cache：上下文管理第一要义</h4>
+<ul>
+<li>System Prompt、基础工具定义、长期规则放前面，<strong>内容与顺序稳定</strong>；</li>
+<li>对话历史追加保存，不修改已发送消息；动态内容（当前文件/进度/时间/工具结果/新 Skill）追加到后；</li>
+<li>工具与 Skill 按需加载，避免每轮重排完整能力列表；</li>
+<li>只在压缩或纠错时接受前缀变化与缓存重算；<strong>缓存命中率是被普遍关注的工程指标</strong>（积分成本敏感）。</li>
+</ul>
+<div class="note">对照：见字如面同样做前缀缓存分区改序（S→C→U→D）与摘要前缀稳定门控；WorkBuddy 把「命中率」显式列为工程指标，值得借鉴为可观测性面板指标。</div>
+<h4>渐进式加载与 Tool Result 契约</h4>
+<ul>
+<li>工具先暴露名称+简介，按需加载完整 Schema，另提供工具检索；Skill 同机制：名称描述 → SKILL.md → 参考资料/脚本；</li>
+<li>Tool Result 超长：分页/截断/写入文件，且<strong>明确告知「结果未完整」+ 总量 + 截断位置 + 继续读取方法</strong>，否则模型把前 100 条当全部；</li>
+<li>错误不只返回 error/堆栈，还返回失败原因、可修正参数、是否可重试、建议下一步；</li>
+<li>意图识别是前置环节：先选对方向，再按需展开，共同控制上下文规模。</li>
+</ul>
+<p><span class="st part">⚠️</span> 产品级压缩触发阈值/水位（如见字如面 80% 硬触发、三级压缩链）<span class="src n">未查到</span>公开口径；团队复盘只给出 Compress 动作与「上下文过长才接受重算」原则。</p>
+
+<h3 id="s2-4">2.4 意图识别与模式澄清</h3>
+<table class="tbl">
+<tr><th>模式</th><th>语义</th><th>风险适配</th></tr>
+<tr><td>Ask 问答</td><td>简单查询/信息检索，AI 只读不执行</td><td>零风险快问快答</td></tr>
+<tr><td>Plan 规划</td><td>复杂任务先拆解步骤，<strong>确认后再执行</strong></td><td>高风险先审后行（HITL）</td></tr>
+<tr><td>Craft 执行</td><td>直接执行并修改文件，交付最终成果</td><td>低风险快速交付</td></tr>
+</table>
+<p><span class="src x">三方</span> 模式三分与见字如面「计划后执行前授权 HITL + 待授权计划续跑」同构；WorkBuddy 把风险分层做成<strong>用户可见的模式选择</strong>，而非仅内部状态。意图识别还决定加载哪类工具/Skill/MCP（2.3 渐进式加载的前置）。<span class="src t">团队</span></p>
+
+<h3 id="s2-5">2.5 运行时 Runtime</h3>
+<div class="hflow">
+  <div class="fstep"><b>理解目标</b><small>识别真正想要的结果</small></div><div class="harrow">→</div>
+  <div class="fstep"><b>补齐上下文</b><small>Workspace/Memory/Skill/环境</small></div><div class="harrow">→</div>
+  <div class="fstep"><b>规划 Todo</b><small>结构化清单</small></div><div class="harrow">→</div>
+  <div class="fstep"><b>工具执行</b><small>验权·审批·审计</small></div><div class="harrow">→</div>
+  <div class="fstep"><b>检查中间结果</b><small>反馈自我纠正</small></div><div class="harrow">→</div>
+  <div class="fstep green"><b>交付·迭代</b><small>验收追问回环</small></div>
+</div>
+<ul>
+<li><strong>ReAct 多轮循环</strong>：判断—行动—观察，每次观察结果入上下文，主上下文渐增 → 必须上下文管理。<span class="src t">团队</span></li>
+<li><strong>结构化任务清单</strong>：大任务先拆 Todo 并持续更新状态，同时治「一次承担过多 / 过早判定完成 / 上下文遗忘」三类长任务失败（借鉴 Anthropic 长任务实践）。<span class="src t">团队</span></li>
+<li><strong>任务状态机</strong>：规划中/进行中/待处理/已完成/失败/已归档；同 Task 内持续追问迭代。<span class="src x">三方</span></li>
+<li><strong>编辑前时间戳校验</strong>：改文件前比较「上次读取时间 vs 文件最后修改时间」，读取后被用户改过则拒写要求重读，避免覆盖最新修改。<span class="src t">团队</span></li>
+<li><strong>并行工具调用</strong>：独立搜索/读取可并行；错误恢复自动重试或降级。<span class="src t">团队</span><span class="src x">三方</span></li>
+</ul>
+
+<h3 id="s2-6">2.6 Sub-agent 与专家团协作 ★（见字如面不涉及）</h3>
+<p>团队复盘的调研案例明确：主 Agent 为每个 Sub-agent 提供<strong>统一输出格式</strong>，但<strong>只提供各自任务所需的上下文</strong>（隔离，减少干扰）；Sub-agent 返回结论/证据/来源/适用范围；主 Agent 汇总去重、识别冲突、补齐缺口。编排层列有「Teams 多 Agent 协作」。<span class="src t">团队</span></p>
+<p>专家团口径：团长自动拆解、成员并行、整合交付。<span class="src x">三方</span> 需区分：<strong>多任务并行</strong>（不同 Task 独立 Workspace，官方明确 ✅）vs <strong>任务内多 Agent 并行</strong>（桌面产品文档未暴露配置 ⚠️，但团队复盘确认 Sub-agent 机制存在 ✅）。</p>
+<div class="cmp"><div class="cmp-head">横向对比 · 子代理</div>
+<table class="tbl wrap">
+<tr><th>系统</th><th>机制</th><th>上下文继承</th></tr>
+<tr><td>WorkBuddy</td><td>Sub-agent / 专家团 / Teams</td><td>主 Agent 按需下发，隔离旁支</td></tr>
+<tr><td>OpenClaw</td><td>后台 Sub-agent 独立 Session</td><td>用户可精细决定继承/隔离</td></tr>
+<tr><td>Claude Code</td><td>subagents（Task 工具）</td><td>独立上下文，结果回传</td></tr>
+<tr><td>见字如面</td><td><span class="st no">❌</span> 无子代理隔离上下文</td><td>单 Agent 主流程 + 后台任务</td></tr>
+</table></div>
+<!-- ============================================================ -->
+<h2 class="sec" id="s3">3 · Agent 知识</h2>
+
+<div class="note reveal">本章口径提示：WorkBuddy 是<strong>执行型办公 Agent</strong>，不是知识库问答系统。它没有公开的产品级向量 RAG / 知识编译管线；「知识」主要靠 <em>Workspace 文件直读 + Connector 知识库 + MCP Resources + 深度研究联网 + Memory 沉淀</em> 获得。因此 3.1 / 3.2 以「不涉及 + 替代机制 + 对照」方式呈现，3.3 深度研究为 ★ 增补。</div>
+
+<h3 id="s3-1">3.1 RAG 口径与替代机制</h3>
+<h4>WorkBuddy 的知识获取路径（无统一向量检索底座）</h4>
+<table class="tbl">
+<tr><th>路径</th><th>机制</th><th>状态</th></tr>
+<tr><td>Workspace 直读</td><td>授权目录内文件即上下文，Agent 读文件/扫描目录，先查已有资料避免重复劳动</td><td><span class="st ok">✅</span><span class="src o">官方</span></td></tr>
+<tr><td>Connector 知识库</td><td>乐享 / 腾讯文档 / 企业知识库按授权访问，数据回流上下文</td><td><span class="st ok">✅</span><span class="src x">三方</span></td></tr>
+<tr><td>MCP Resources</td><td>有 URI 的只读内容，应用/Agent 驱动读取后直接拼进 messages（不经 tool）</td><td><span class="st ok">✅</span><span class="src t">团队</span></td></tr>
+<tr><td>深度研究联网</td><td>调研 Skill + Sub-agent 检索一手资料，带引用大纲（见 3.3）</td><td><span class="st ok">✅</span><span class="src t">团队</span></td></tr>
+<tr><td>聊天历史检索</td><td>团队复盘称历史「可作 RAG 检索源」（Retrieve 动作），但未披露 embedding/向量库/重排</td><td><span class="st part">⚠️</span><span class="src t">团队</span></td></tr>
+<tr><td>产品级向量 RAG</td><td>BM25/向量混合检索、RRF 融合、Rerank、证据校验等管线</td><td><span class="st no">❌</span><span class="src n">未查到</span></td></tr>
+</table>
+<div class="cmp"><div class="cmp-head">横向对比 · 知识检索</div>
+<table class="tbl wrap">
+<tr><th>维度</th><th>WorkBuddy</th><th>见字如面</th></tr>
+<tr><td>检索底座</td><td>文件直读 + Connector + MCP，无公开向量库</td><td>BM25 + FAISS 双路 → RRF 融合 → 多提供商 Rerank</td></tr>
+<tr><td>证据可信</td><td>深度研究记录来源、区分观点与推论</td><td>Self-RAG 证据校验 + 引用回链 + 拒答兜底</td></tr>
+<tr><td>知识组织</td><td>Workspace 目录 + Project 规则 + Memory</td><td>llm-wiki 编译层（主题聚合/结构化）</td></tr>
+<tr><td>适用命题</td><td>「替我把活干完」——知识服务于执行</td><td>「可信地回答」——知识服务于问答</td></tr>
+</table></div>
+<div class="impact">统一检索底座：跨文档语义召回、引用可信度、拒答兜底无产品化保障；知识问答高度依赖「文件在场 + 连接器授权」，离开授权目录即失去知识来源。这正是见字如面 RAG 工程的价值所在。</div>
+
+<h3 id="s3-2">3.2 知识编译：不涉及（替代机制）</h3>
+<p>见字如面的 <code>llm-wiki</code> 编译层（把碎片笔记编译成主题聚合、可检索的结构化 wiki）在 WorkBuddy <span class="st no">❌</span> 无对应产品。其「知识沉淀」由四类资产分担：<span class="src t">团队</span><span class="src x">三方</span></p>
+<table class="tbl">
+<tr><th>替代资产</th><th>沉淀什么</th><th>与 llm-wiki 的差异</th></tr>
+<tr><td>Skill</td><td>经过验证的「做事方法」（程序性知识）</td><td>面向执行流程，非面向主题知识聚合</td></tr>
+<tr><td>Project</td><td>团队规则 / 连接器 / 专家 / 技能，发任务自动注入</td><td>面向协作约定，非知识编译产物</td></tr>
+<tr><td>Memory</td><td>稳定事实 / 背景 / 偏好（陈述性知识）</td><td>面向个体画像，非文档级 wiki</td></tr>
+<tr><td>artifact 产物</td><td>报告 / 表格 / PPT 等交付物本身</td><td>「产物即知识」，但无再编译/再检索管线</td></tr>
+</table>
+<div class="good">同构决策：WorkBuddy「程序性记忆 → Skill」与见字如面「主题知识 → wiki、偏好 → 记忆层」都是<em>把不同性质的知识放进不同载体</em>，避免一个 Memory 大杂烩。区别在 WorkBuddy 偏「方法固化」，见字如面偏「知识编译」。</div>
+
+<h3 id="s3-3">3.3 深度研究 ★（见字如面不涉及）</h3>
+<p>团队复盘给出的调研工作流是 WorkBuddy 最接近「知识工程」的能力：<span class="src t">团队</span></p>
+<div class="flow">
+  <div class="fstep blue"><span class="who">前置</span>检查 Workspace 已有资料/规则，读 Memory，加载调研 Skill</div><div class="farrow">↓</div>
+  <div class="fstep blue"><span class="who">原则</span><b>一手资料优先</b>、记录来源、<b>区分观点与推论</b>、标注适用范围</div><div class="farrow">↓</div>
+  <div class="fstep blue"><span class="who">编排</span>主 Agent 分配 Sub-agent，统一输出格式、只给各自所需上下文（隔离）</div><div class="farrow">↓</div>
+  <div class="fstep blue"><span class="who">汇总</span>去重 → 识别冲突 → 补齐缺口 → 带引用大纲 + 保存任务状态</div>
+</div>
+<p>本机未见专门的 deep-research 产物目录实证 <span class="st part">⚠️</span><span class="src l">本机</span>，机制存在性由团队复盘确认 <span class="st ok">✅</span><span class="src t">团队</span>。对照：见字如面无独立深度研究编排，其「研究」能力体现在 RAG 问答与 wiki 编译，而非多 Sub-agent 联网调研。</p>
+
+<!-- ============================================================ -->
+<h2 class="sec" id="s4">4 · Agent 工具</h2>
+
+<h3 id="s4-1">4.1 Function Calling：模型请求、Agent 执行</h3>
+<div class="flow">
+  <div class="fstep"><span class="who">产品</span>把工具名称/用途/参数 Schema 提供给模型</div><div class="farrow">↓</div>
+  <div class="fstep"><span class="who">模型</span>根据目标输出结构化调用请求</div><div class="farrow">↓</div>
+  <div class="fstep gold"><span class="who">Agent</span><b>校验参数 + 检查权限</b>，执行 API/脚本/本地函数</div><div class="farrow">↓</div>
+  <div class="fstep"><span class="who">Agent</span>执行结果作为 tool result 放回上下文</div><div class="farrow">↓</div>
+  <div class="fstep green"><span class="who">模型</span>读取结果，决定直接回答或继续调用</div>
+</div>
+<pre class="code"><span class="c"># 团队复盘示例工具定义（作为上下文提供给模型）</span>
+{ <span class="k">"type"</span>: <span class="s">"function"</span>, <span class="k">"name"</span>: <span class="s">"get_match_status"</span>,
+  <span class="k">"description"</span>: <span class="s">"查询指定赛事在指定日期的实时或最终赛况…"</span>,
+  <span class="k">"parameters"</span>: { <span class="k">"type"</span>: <span class="s">"object"</span>,
+    <span class="k">"properties"</span>: { competition, team, date },
+    <span class="k">"required"</span>: [<span class="s">"competition"</span>, <span class="s">"team"</span>],
+    <span class="k">"additionalProperties"</span>: <span class="k">false</span> } }</pre>
+<div class="good">关键要点：<strong>持有 API Key、发起请求、修改数据的是 Agent，不是模型</strong>。因此权限、审批、参数校验、审计日志必须由模型外部的工程机制执行——把校验放在 Agent 执行层，是高风险操作能被拦下的前提。<span class="src t">团队</span></div>
+<p>渐进披露：工具先暴露名称+简介，按需加载完整 Schema，另提供工具检索；Tool Result 超长须分页/截断/写文件，并明确告知「未完整 + 总量 + 截断位置 + 继续读取方法」；错误返回失败原因/可修正参数/是否可重试/建议下一步（详见 2.3）。<span class="src t">团队</span></p>
+
+<h3 id="s4-2">4.2 Skills 技能体系</h3>
+<table class="tbl">
+<tr><th>要素</th><th>内容</th><th>来源</th></tr>
+<tr><td>载体</td><td><code>SKILL.md</code>（步骤/约束/验收标准/失败分支）+ 配套脚本/参考资料</td><td><span class="src t">团队</span></td></tr>
+<tr><td>加载</td><td>渐进式：名称描述 → SKILL.md → 参考资料/脚本，避免每轮重排能力列表</td><td><span class="src t">团队</span></td></tr>
+<tr><td>触发</td><td>AI 自动判断是否调用，后台静默执行（不弹新窗口）；也可 <code>/</code> 主动调用</td><td><span class="src x">三方</span><span class="src o">官方</span></td></tr>
+<tr><td>市场</td><td>内置 10000+ 技能（三方宣称）；本机 <code>.skill-list-cache.json</code> 缓存</td><td><span class="src x">三方</span><span class="src l">本机</span></td></tr>
+<tr><td>沉淀</td><td>程序性记忆不进长期 Memory，经验证的工作方法固化成 Skill（可版本/评审/测试/回滚）</td><td><span class="src t">团队</span></td></tr>
+<tr><td>自定义</td><td>用户/开发者可经 MCP 创建自定义技能，把个人经验转为组织智慧</td><td><span class="src x">三方</span></td></tr>
+</table>
+<div class="impact">Skill 安全扫描：Skill 可携带脚本，第三方 Skill 等于「可执行的经验」，若无扫描/权限约束/来源校验，市场分发即供应链攻击面。团队复盘把 Skill 与 Tool/Plugin 并列为需治理的资产。<span class="src t">团队</span></div>
+<div class="note">对照见字如面：本项目 Skill 治理体系（注册/限制/工作流/黑名单/评测）与 WorkBuddy Skill 市场同构，但见字如面侧重<em>服务端多租户治理与评测门禁</em>，WorkBuddy 侧重<em>本机渐进加载与程序性知识沉淀</em>。</div>
+
+<h3 id="s4-3">4.3 CLI 与沙箱</h3>
+<h4>权限两模式 + 高危审批</h4>
+<table class="tbl">
+<tr><th>模式</th><th>边界</th><th>适配</th></tr>
+<tr><td>默认权限</td><td>授权 Workspace 目录内操作；删除/发送/支付/发布等高危动作二次确认（Approval Gate）</td><td>日常办公，风险可控</td></tr>
+<tr><td>完全访问</td><td>放宽目录/命令约束（用户显式选择）</td><td>重度自动化，自担风险</td></tr>
+</table>
+<ul>
+<li><strong>安全删除</strong>：删除走回收站而非直接抹除，可恢复。<span class="src x">三方</span></li>
+<li><strong>编辑前时间戳校验</strong>：读取后被用户改过则拒写要求重读，避免覆盖最新修改。<span class="src t">团队</span></li>
+<li><strong>命令约束</strong>：Allowlist / denylist + 高危指令拦截。<span class="src t">团队</span><span class="src x">三方</span></li>
+<li><span class="st part">⚠️</span> <strong>OS 级沙箱</strong>（seatbelt / landlock / 容器隔离）<span class="src n">未查到</span>公开口径；三方称「沙箱隔离」，本机仅见 <code>editor-sdk-sandbox-ws</code>（编辑器 SDK 沙箱，非 OS 命令沙箱）<span class="src l">本机</span>。</li>
+</ul>
+<div class="cmp"><div class="cmp-head">横向对比 · 执行隔离</div>
+<table class="tbl wrap">
+<tr><th>系统</th><th>隔离手段</th></tr>
+<tr><td>WorkBuddy</td><td>Workspace 目录边界 + 权限两模式 + Approval Gate + 安全删除（应用层）</td></tr>
+<tr><td>Claude Code</td><td>OS 级沙箱（seatbelt/landlock）+ 权限规则 + Hooks</td></tr>
+<tr><td>见字如面</td><td><code>sandbox_worker</code> 服务端隔离执行 + 多租户边界 + 网关收口</td></tr>
+</table></div>
+
+<h3 id="s4-4">4.4 Connector 与 MCP ★（见字如面不涉及）</h3>
+<h4>Connector：外部业务系统接入</h4>
+<p>清单（三方/官方）：QQ 邮箱、乐享（知识库）、腾讯文档、TAPD、微云、自定义连接器；金融场景 Wind / 同花顺 / 东方财富。本机 <code>.connectors-marketplace.meta.json</code> 市场元数据缓存。<span class="src x">三方</span><span class="src l">本机</span> 每个 Connector <strong>独立授权</strong>，按用户许可访问数据。</p>
+<h4>MCP 三原语：关键差异在「谁来驱动」</h4>
+<table class="tbl">
+<tr><th>原语</th><th>是什么</th><th>驱动方</th><th>回流方式</th></tr>
+<tr><td>Resources</td><td>有 URI 的只读内容（文件/记录/实时数据）</td><td>应用 / Agent 驱动</td><td>读出直接拼进 messages，不经 tool</td></tr>
+<tr><td>Tools</td><td>模型可调用的动作/函数</td><td>模型驱动</td><td>text 回流上下文；structuredContent 可分流给 UI</td></tr>
+<tr><td>Prompts</td><td>Server 预组织的可复用消息模板</td><td>用户驱动（斜杠命令）</td><td>模板可引用 resource，指令+文件打包带入</td></tr>
+</table>
+<p><strong>MCP Apps</strong>（2026 官方扩展）：工具返回可直接渲染在对话中的交互式 UI（看板/图表/表单/确认界面）；面向模型的摘要进上下文，面向用户的交互走 UI——<em>不是所有外部内容都要进模型上下文</em>。<span class="src t">团队</span></p>
+<div class="note">对照：见字如面以服务端网关统一收口模型/工具调用（多租户、可评测）；WorkBuddy 以 MCP 标准化<em>本机对外部系统的接入</em>，重心在生态扩展与授权边界，而非服务端治理。</div>
+
+<h3 id="s4-5">4.5 Office 产物与验收 ★（见字如面不涉及）</h3>
+<ul>
+<li><strong>Computer Use</strong>：直接操作本地文件系统，读写 Word / Excel / PPT / PDF。<span class="src x">三方</span></li>
+<li><strong>产物索引</strong>：本机 <code>artifact-index/&lt;uuid&gt;.json</code> + <code>blobs/</code> 实证产物登记与二进制存储。<span class="src l">本机</span></li>
+<li><strong>结果区四视图</strong>：产物 / 全部文件 / 变更 / 预览——<em>先验收再接受</em>，把「交付」做成可检查的界面而非一段回复。<span class="src o">官方</span></li>
+<li><strong>分享·归档</strong>：上传云端 / 保留源文件 / 导出 PDF。<span class="src o">官方</span></li>
+</ul>
+<div class="good">设计原理：执行型 Agent 的可信度来自<em>产物可验收</em>。结果区 + artifact-index 让「它到底改了什么、产出了什么」可核对，这是 WorkBuddy 区别于纯对话 AI 的交付闭环。见字如面以「聊天引用 + 文档预览」承担类似职责，但无文件变更级验收视图。</div>
+
+<h3 id="s4-6">4.6 IM 远程与自动化 ★（见字如面不涉及）</h3>
+<div class="grid2">
+<div class="card">
+<h4>IM 远程触发</h4>
+<p>渠道：微信 / 企业微信 / QQ / 钉钉 / 飞书 / Slack / Telegram。手机发指令 → 桌面端接收执行 → 结果回传 IM / 保存指定目录。<span class="src x">三方</span></p>
+<p><strong>硬约束</strong>：电脑需开机且 WorkBuddy 运行中（本地执行模型决定）。<span class="src x">三方</span></p>
+</div>
+<div class="card">
+<h4>定时自动化五要素</h4>
+<p>工作空间 + 提示词 + 模型 + Skill + 定时规则（Cron）。到点自动在授权 Workspace 执行既定任务。<span class="src x">三方</span></p>
+<p>本质：把「一次性对话」升级为「可重复的无人值守工作流」。</p>
+</div>
+</div>
+<div class="impact">远程/自动化治理：无人值守 + 远程触发放大权限风险，必须与 Approval Gate / 审计 / Workspace 边界联动，否则「定时删文件」类任务不可控。见字如面不涉及 IM/定时，其后台任务以服务端队列 + 租户隔离承担类似无人值守职责。</div>
+
+<h3 id="s4-7">4.7 Plugin 能力打包 ★（见字如面不涉及）</h3>
+<p>Plugin 是比 Skill / Connector 更高层的<em>能力打包单元</em>：<span class="src t">团队</span></p>
+<div class="formula">Plugin = MCP（外部接入）+ Skills（做事方法）+ Rules（规则）+ Hooks（生命周期钩子）+ Assets（资源）</div>
+<table class="tbl">
+<tr><th>资产</th><th>粒度</th><th>解决什么</th></tr>
+<tr><td>Tool</td><td>单个动作</td><td>模型能执行什么</td></tr>
+<tr><td>Skill</td><td>一类任务的做法</td><td>某件事该怎么做的可复用流程</td></tr>
+<tr><td>Connector / MCP</td><td>一个外部系统</td><td>标准化接入外部数据/工具</td></tr>
+<tr><td>Plugin</td><td>一套完整能力</td><td>把 MCP+Skill+Rules+Hooks+Assets 打包分发，按作用域（用户/项目/团队）启用</td></tr>
+</table>
+<div class="note">对照：见字如面以「Skill 治理 + 工具注册 + 网关角色」在服务端组织能力；WorkBuddy 以 Plugin 在<em>本机/生态侧</em>打包分发能力，二者是「服务端治理」与「客户端打包」两种工程取向。</div>
+<!-- ============================================================ -->
+<h2 class="sec" id="s5">5 · Agent 工程化</h2>
+
+<h3 id="s5-1">5.1 模型接入与路由</h3>
+<table class="tbl">
+<tr><th>能力</th><th>WorkBuddy</th><th>状态</th></tr>
+<tr><td>内置模型</td><td>产品自带模型服务，积分计费</td><td><span class="st ok">✅</span><span class="src x">三方</span></td></tr>
+<tr><td>第三方模型</td><td>用户填 API Key（存本地），输入转发第三方；兼容国产模型</td><td><span class="st ok">✅</span><span class="src o">官方</span><span class="src t">团队</span></td></tr>
+<tr><td>自动选模</td><td>自动模式按任务类型选模型；场景可指定</td><td><span class="st ok">✅</span><span class="src x">三方</span></td></tr>
+<tr><td>多模型路由</td><td>编排层按能力/成本路由不同模型</td><td><span class="st ok">✅</span><span class="src t">团队</span></td></tr>
+<tr><td>多角色网关</td><td>用户可配的业务角色级路由（如 chat/intent/embed/rerank/ocr 分角色）</td><td><span class="st no">❌</span><span class="src n">未查到</span></td></tr>
+<tr><td>主备故障切换</td><td>上游健康探测 + 自动 failover 晋升</td><td><span class="st no">❌</span><span class="src n">未查到</span></td></tr>
+<tr><td>语义缓存</td><td>相似问题命中缓存复用答案</td><td><span class="st no">❌</span><span class="src n">未查到</span></td></tr>
+</table>
+<div class="cmp"><div class="cmp-head">横向对比 · 模型网关</div>
+<table class="tbl wrap">
+<tr><th>维度</th><th>WorkBuddy</th><th>见字如面</th></tr>
+<tr><td>路由粒度</td><td>任务级自动选模 + 多模型路由</td><td><strong>15 个业务角色</strong>（chat_answer/intent_rewrite/evidence_check/tool_decision/wiki_compile/embed/rerank/ocr/memory_extract/session_summary 等）</td></tr>
+<tr><td>上游类别</td><td>内置 + 第三方 Key</td><td>4 类（llm/embedding/rerank/ocr）× 多提供商</td></tr>
+<tr><td>可用性</td><td>错误恢复重试/降级（任务级）</td><td>主备故障切换 + 语义缓存 v2 + 严格观测告警</td></tr>
+<tr><td>治理重心</td><td>本机接入与成本（积分）</td><td>服务端多租户收口与可评测</td></tr>
+</table></div>
+<div class="impact">多角色网关：不同业务环节（意图/证据/工具决策/记忆抽取）无法按角色独立选模与限流，成本与质量难以精细权衡；故障切换/语义缓存缺失则可用性与重复问答成本无产品化保障。这是见字如面网关工程的核心价值。</div>
+
+<h3 id="s5-2">5.2 评估与可观测性</h3>
+<h4>计算型 vs 推断型控制（反馈层核心原则）</h4>
+<div class="good">能用<strong>计算型信号</strong>（linter / 类型检查 / 单测）解决的优先确定性程序；<strong>语义判断</strong>才交给审查 Agent；并按风险把昂贵检查后移（反馈左移）。这让问题在进入人工审查前先自我纠正。<span class="src t">团队</span></div>
+<ul>
+<li><strong>审计留痕</strong>：本机 <code>audit-log/YYYY-MM-DD.jsonl</code> 按日记录动作，可回放追溯。<span class="src l">本机</span></li>
+<li><strong>Evaluator 分离</strong>：执行与验收分离，产物可检查（结果区四视图）。<span class="src t">团队</span><span class="src o">官方</span></li>
+<li><strong>缓存命中率</strong>：Prompt Cache 命中率被显式列为工程指标（积分成本敏感）。<span class="src t">团队</span></li>
+<li><span class="st part">⚠️</span> <strong>产品级评测面板</strong>（Ragas / DeepEval 四指标、回归门禁）<span class="src n">未查到</span>公开口径。</li>
+</ul>
+<div class="cmp"><div class="cmp-head">横向对比 · 评测与观测</div>
+<table class="tbl wrap">
+<tr><th>维度</th><th>WorkBuddy</th><th>见字如面</th></tr>
+<tr><td>质量信号</td><td>计算型检查 + 审查 Agent + 产物验收</td><td>Ragas 四指标 + Self-RAG 证据校验</td></tr>
+<tr><td>度量</td><td>缓存命中率、积分消耗</td><td>6 段 Token 度量 + 上下文用量 badge</td></tr>
+<tr><td>回归</td><td>随模型/问题迭代规则（迭代层）</td><td>72 测试文件 / 1063 用例 + 评测门禁</td></tr>
+<tr><td>留痕</td><td>audit-log jsonl（本机）</td><td>trace / metrics / logs 可观测面板</td></tr>
+</table></div>
+
+<h3 id="s5-3">5.3 安全防护</h3>
+<table class="tbl">
+<tr><th>机制</th><th>WorkBuddy</th><th>来源</th></tr>
+<tr><td>最小权限</td><td>默认仅授权 Workspace；完全访问需显式选择</td><td><span class="src o">官方</span><span class="src x">三方</span></td></tr>
+<tr><td>Approval Gate</td><td>删除/发送/支付/发布等不可逆动作执行前确认</td><td><span class="src t">团队</span></td></tr>
+<tr><td>沙箱/命令约束</td><td>Allowlist/denylist + 高危拦截 + 安全删除（应用层，非 OS 沙箱 ⚠️）</td><td><span class="src t">团队</span><span class="src x">三方</span></td></tr>
+<tr><td>数据边界</td><td><strong>「本地文件操作」≠「数据不出机」</strong>：自定义模型输入转发第三方</td><td><span class="src x">三方</span></td></tr>
+<tr><td>Skill 扫描</td><td>第三方 Skill 可携脚本，需来源校验/权限约束（供应链风险）</td><td><span class="src t">团队</span></td></tr>
+<tr><td>审计</td><td>audit-log 按日 jsonl 留痕</td><td><span class="src l">本机</span></td></tr>
+</table>
+<div class="note">对照见字如面：本项目安全重心在<em>服务端</em>——SSRF 防护、PII 脱敏、多租户隔离、网关收口、工具黑名单；WorkBuddy 重心在<em>本机</em>——目录边界、审批门、安全删除、数据转发透明化。两者威胁模型不同（多用户服务 vs 单用户桌面）。</div>
+
+<h3 id="s5-4">5.4 部署运维与企业形态</h3>
+<table class="tbl">
+<tr><th>形态</th><th>定位</th><th>核心能力</th></tr>
+<tr><td>桌面个人版</td><td>超级个体</td><td>Win / Mac（三方称 Mac 功能与稳定性弱于 Win ⚠️）</td></tr>
+<tr><td>旗舰版（SaaS）</td><td>中小团队</td><td>注册即用，统一身份/权限/安全审计</td></tr>
+<tr><td>专享版（专有云）</td><td>中大型企业</td><td>云端专属资源池 + VPC 网络隔离</td></tr>
+<tr><td>私有化版</td><td>金融政企</td><td>自备算力与模型，数据不出域</td></tr>
+</table>
+<p><span class="src x">三方</span> 企业版核心价值：沉淀团队记忆、管理 AI 资产，把散落文档/会议/知识库的企业数据与工作上下文连为一体。<strong>CodeBuddy CloudAgent</strong>：云端托管 Harness，与执行沙箱解耦——「治理上云、执行可近」。<span class="src x">三方</span></p>
+<div class="note">对照见字如面：本项目以 <code>docker-compose</code> + Nginx + CI/CD（GitHub Actions）交付多用户 Web 服务，重心在<em>服务端可重复部署与回归门禁</em>；WorkBuddy 重心在<em>桌面分发 + 企业三形态 + 云端托管</em>。</div>
+
+<!-- ============================================================ -->
+<h2 class="sec" id="s6">6 · 总对比与下一步方向</h2>
+
+<h3 id="s6-1">6.1 能力矩阵总览</h3>
+<p><span class="st ok">✅</span> 已实现 / <span class="st part">⚠️</span> 部分·opaque / <span class="st no">❌</span> 缺口·不涉及。WorkBuddy 列以公开口径 + 本机实测为准。</p>
+<table class="tbl wrap">
+<tr><th>能力</th><th>见字如面</th><th>WorkBuddy</th><th>Claude Code</th><th>OpenClaw</th><th>Codex</th></tr>
+<tr><td>多用户/多租户</td><td class="st ok">✅</td><td class="st part">⚠️企业版</td><td class="st no">❌</td><td class="st no">❌</td><td class="st part">⚠️</td></tr>
+<tr><td>向量 RAG 混合检索</td><td class="st ok">✅</td><td class="st no">❌</td><td class="st no">❌</td><td class="st no">❌</td><td class="st no">❌</td></tr>
+<tr><td>知识编译 wiki</td><td class="st ok">✅</td><td class="st no">❌</td><td class="st no">❌</td><td class="st no">❌</td><td class="st no">❌</td></tr>
+<tr><td>记忆分层</td><td class="st ok">✅五层MD</td><td class="st ok">✅5×5</td><td class="st ok">✅四层</td><td class="st ok">✅文件</td><td class="st part">⚠️</td></tr>
+<tr><td>程序性→Skill</td><td class="st part">⚠️</td><td class="st ok">✅</td><td class="st ok">✅</td><td class="st part">⚠️</td><td class="st part">⚠️</td></tr>
+<tr><td>上下文压缩链</td><td class="st ok">✅三级</td><td class="st part">⚠️原则</td><td class="st ok">✅</td><td class="st part">⚠️</td><td class="st ok">✅</td></tr>
+<tr><td>Prompt Cache</td><td class="st ok">✅分区</td><td class="st ok">✅五规则</td><td class="st ok">✅</td><td class="st part">⚠️</td><td class="st ok">✅</td></tr>
+<tr><td>意图/模式澄清</td><td class="st ok">✅HITL</td><td class="st ok">✅三模式</td><td class="st ok">✅plan</td><td class="st part">⚠️</td><td class="st ok">✅</td></tr>
+<tr><td>Sub-agent 隔离</td><td class="st no">❌</td><td class="st ok">✅</td><td class="st ok">✅</td><td class="st ok">✅</td><td class="st part">⚠️</td></tr>
+<tr><td>Function Calling</td><td class="st ok">✅</td><td class="st ok">✅</td><td class="st ok">✅</td><td class="st ok">✅</td><td class="st ok">✅</td></tr>
+<tr><td>Skill 市场/治理</td><td class="st ok">✅治理</td><td class="st ok">✅市场</td><td class="st ok">✅</td><td class="st ok">✅</td><td class="st part">⚠️</td></tr>
+<tr><td>MCP / Connector</td><td class="st part">⚠️</td><td class="st ok">✅</td><td class="st ok">✅</td><td class="st ok">✅</td><td class="st ok">✅</td></tr>
+<tr><td>Plugin 打包</td><td class="st no">❌</td><td class="st ok">✅</td><td class="st ok">✅</td><td class="st part">⚠️</td><td class="st part">⚠️</td></tr>
+<tr><td>OS 级沙箱</td><td class="st part">⚠️worker</td><td class="st no">❌</td><td class="st ok">✅</td><td class="st part">⚠️</td><td class="st ok">✅</td></tr>
+<tr><td>权限审批门</td><td class="st ok">✅HITL</td><td class="st ok">✅</td><td class="st ok">✅</td><td class="st ok">✅</td><td class="st ok">✅</td></tr>
+<tr><td>审计留痕</td><td class="st ok">✅trace</td><td class="st ok">✅jsonl</td><td class="st part">⚠️</td><td class="st part">⚠️</td><td class="st part">⚠️</td></tr>
+<tr><td>模型网关多角色</td><td class="st ok">✅15角色</td><td class="st no">❌</td><td class="st no">❌</td><td class="st part">⚠️</td><td class="st no">❌</td></tr>
+<tr><td>故障切换/语义缓存</td><td class="st ok">✅</td><td class="st no">❌</td><td class="st no">❌</td><td class="st no">❌</td><td class="st no">❌</td></tr>
+<tr><td>评测闭环 Ragas</td><td class="st ok">✅</td><td class="st no">❌</td><td class="st no">❌</td><td class="st no">❌</td><td class="st part">⚠️</td></tr>
+<tr><td>可观测面板</td><td class="st ok">✅</td><td class="st part">⚠️audit</td><td class="st part">⚠️</td><td class="st part">⚠️</td><td class="st part">⚠️</td></tr>
+<tr><td>结果验收区</td><td class="st part">⚠️预览</td><td class="st ok">✅四视图</td><td class="st part">⚠️diff</td><td class="st part">⚠️</td><td class="st part">⚠️PR</td></tr>
+<tr><td>IM 远程/自动化</td><td class="st no">❌</td><td class="st ok">✅</td><td class="st no">❌</td><td class="st ok">✅</td><td class="st no">❌</td></tr>
+<tr><td>企业私有化</td><td class="st part">⚠️自托管</td><td class="st ok">✅三形态</td><td class="st part">⚠️</td><td class="st part">⚠️</td><td class="st part">⚠️</td></tr>
+</table>
+
+<h3 id="s6-2">6.2 定位差异</h3>
+<div class="grid2">
+<div class="card">
+<h4>WorkBuddy：执行型办公 Agent</h4>
+<p>第一命题是「把 Agent 放进真实办公环境替人干活」。重心：<strong>Workspace 边界、结果验收、IM 远程、自动化、Connector 生态、本机权限治理</strong>。知识服务于执行，模型无状态抽象 + Harness 五层是工程骨架。</p>
+</div>
+<div class="card">
+<h4>见字如面：可信知识问答 SaaS</h4>
+<p>第一命题是「多用户可信问答」。重心：<strong>网关收口、RAG 底座、知识编译、评测闭环、租户隔离、可观测性</strong>。执行服务于回答，15 角色网关 + 三级压缩 + Ragas 门禁是工程骨架。</p>
+</div>
+</div>
+<div class="note">结论：两者<strong>互补而非替代</strong>。WorkBuddy 强在「交付闭环与生态接入」，见字如面强在「知识可信与服务端治理」。把 WorkBuddy 的验收/远程/打包思路，与见字如面的 RAG/网关/评测思路结合，才是完整的办公 Agent 工程图景。</div>
+
+<h3 id="s6-3">6.3 下一步方向（双向借鉴）</h3>
+<h4>见字如面可借鉴 WorkBuddy</h4>
+<ul>
+<li><strong>结果验收区 + artifact-index</strong>：把「产物可检查」做成界面，文件变更级验收；</li>
+<li><strong>IM 远程 + 自动化五要素</strong>：扩展无人值守工作流入口（需联动权限/审计）；</li>
+<li><strong>Sub-agent 隔离</strong>：旁支任务独立上下文，只带回结论/证据/来源；</li>
+<li><strong>Project 团队上下文 + Plugin 打包</strong>：团队规则自动注入、能力打包分发；</li>
+<li><strong>记忆准入 + 程序性→Skill</strong>：明确「哪些历史有资格影响未来」，工作方法固化成可版本/回滚 Skill；</li>
+<li><strong>Prompt Cache 命中率指标 + 时间戳校验</strong>：纳入可观测面板与编辑安全。</li>
+</ul>
+<h4>WorkBuddy 公开口径下的缺口（见字如面已覆盖）</h4>
+<ul>
+<li>产品级向量 RAG 知识库与知识编译；</li>
+<li>评测闭环（Ragas/DeepEval）与回归门禁；</li>
+<li>OS 级沙箱与多租户隔离；</li>
+<li>可观测面板（trace/metrics/logs）；</li>
+<li>多角色模型网关、主备故障切换、语义缓存。</li>
+</ul>
+
+<h3 id="s6-4">6.4 一句话总结</h3>
+<div class="good" style="font-size:15px"><strong>WorkBuddy 用 Harness 五层工程把国产模型做成「可验收的桌面办公执行体」</strong>——模型只负责理解/规划/推理/生成，产品侧负责上下文组织、工具调用、权限边界、结果验证与跨会话延续；它与见字如面「可信知识问答 SaaS」是同一 Agent 工程图谱上<em>执行侧</em>与<em>知识侧</em>的两个互补极点。</div>
+
+<!-- ============================================================ -->
+<h2 class="sec" id="sA">附录 · 来源与口径</h2>
+<table class="tbl wrap">
+<tr><th>标签</th><th>来源</th><th>采信范围</th></tr>
+<tr><td><span class="src o">官方</span></td><td>workbuddy.ai 官方文档（Overview / Quickstart）</td><td>定位、双模式、三栏布局、@/、模型选择、工作空间与默认权限、结果区四视图</td></tr>
+<tr><td><span class="src t">团队</span></td><td>WorkBuddy 策略产品经理 Anne《万字复盘：从模型到可用 Agent，WorkBuddy 的 Harness 工程是怎么做的》（Founder Park / 智源社区转载，2026-07）</td><td>模型无状态抽象、System Prompt 契约、MCP 三原语、Context Engineering 五动作、Prompt Cache 五规则、记忆五类型×五作用域、Harness 五层、时间戳校验、Sub-agent 隔离</td></tr>
+<tr><td><span class="src x">三方</span></td><td>博客园天戈朱《运行逻辑解读》、腾讯云开发者社区《从对话式 AI 到执行型智能体》等</td><td>六层架构、Task/Workspace/Project/Memory、记忆四层载体、权限两模式、Connector 清单、IM 渠道、自动化、专家/专家团、企业三形态。<strong>150+ 专家 / 10000+ 技能 / 2000 万月活等运营数字仅三方宣称，不作官方口径</strong></td></tr>
+<tr><td><span class="src l">本机</span></td><td>本机 <code>~/.workbuddy</code> 与项目 Workspace <code>.workbuddy/</code> 实测</td><td>workbuddy.db + 迁移目录、BOOTSTRAP/IDENTITY/SOUL/USER.md、memory/&lt;uid&gt;_memory.md(.bak)、audit-log/*.jsonl、artifact-index/*.json、blobs/、.skill-list-cache.json、.connectors-marketplace.meta.json、Playwright 复用标记、editor-sdk-sandbox-ws、Workspace 日级工作日志</td></tr>
+<tr><td><span class="src n">未查到</span></td><td>公开资料未披露</td><td>产品级向量 RAG、压缩触发阈值/水位、评测面板、OS 级沙箱、用户可配多角色网关/故障切换/语义缓存</td></tr>
+</table>
+<div class="note">三态口径：<span class="st ok">✅ 已实现</span>（有官方/团队/本机证据）、<span class="st part">⚠️ 部分/opaque</span>（机制存在但细节不可见，或仅三方宣称）、<span class="st no">❌ 缺口/不涉及</span>（公开口径无对应能力）。冲突数字不采信；★ 节为 WorkBuddy 有、见字如面不涉及的增补章节（2.6 / 3.3 / 4.4–4.7）。本文档为技术分析，非官方背书。</div>
+
+</main>
+<button id="backtop" aria-label="回到顶部">↑</button>
+<script>
+(function(){
+  var prog=document.getElementById('progress');
+  var back=document.getElementById('backtop');
+  var links=[].slice.call(document.querySelectorAll('#sidebar a'));
+  var heads=links.map(function(a){return document.getElementById(a.getAttribute('href').slice(1));}).filter(Boolean);
+  function onScroll(){
+    var st=window.scrollY||document.documentElement.scrollTop;
+    var h=document.documentElement.scrollHeight-window.innerHeight;
+    prog.style.width=(h>0?(st/h*100):0)+'%';
+    back.style.display=st>600?'block':'none';
+    var cur=null;
+    for(var i=0;i<heads.length;i++){ if(heads[i].offsetTop-130<=st) cur=heads[i]; }
+    links.forEach(function(a){a.classList.toggle('active', !!cur&&a.getAttribute('href')==='#'+cur.id);});
+  }
+  window.addEventListener('scroll',onScroll,{passive:true});
+  window.addEventListener('resize',onScroll);
+  back.addEventListener('click',function(){window.scrollTo({top:0,behavior:'smooth'});});
+  if('IntersectionObserver' in window){
+    var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('on');io.unobserve(e.target);}});},{threshold:.06});
+    document.querySelectorAll('.reveal').forEach(function(el){io.observe(el);});
+  } else { document.querySelectorAll('.reveal').forEach(function(el){el.classList.add('on');}); }
+  var sel=document.getElementById('mnav');
+  links.forEach(function(a){var o=document.createElement('option');o.value=a.getAttribute('href');o.textContent=a.textContent;sel.appendChild(o);});
+  sel.addEventListener('change',function(){var t=document.getElementById(this.value.slice(1));if(t)window.scrollTo({top:t.offsetTop-70,behavior:'smooth'});});
+  onScroll();
+})();
+</script>
+</body>
+</html>

@@ -20,13 +20,31 @@ class DeploymentError(RuntimeError):
     pass
 
 
+def describe(args):
+    """报错里带上 compose 子命令：config 失败=插值/配置问题，up 失败=容器起不来/健康检查不过。"""
+    if args[:2] == ["docker", "compose"]:
+        for token in args[2:]:
+            if token in {"config", "up", "ps", "logs", "stop", "restart", "down", "pull", "exec"}:
+                return "docker compose " + token
+    return " ".join(args[:2])
+
+
 def run(args):
     # capture_output/text 为 3.7+ 参数；3.6 用 PIPE + universal_newlines 等价实现。
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True)
     if result.returncode:
-        # Compose 输出可能包含插值后的密钥，禁止透传。
-        raise DeploymentError(f"命令失败：{' '.join(args[:2])}（退出码 {result.returncode}）；已停止后续步骤")
+        # Compose 输出可能包含插值后的密钥，默认禁止透传；
+        # DEPLOY_DEBUG=1 为运维显式 opted-in 的排障开关（仅在自己的服务器上开启）。
+        if os.environ.get("DEPLOY_DEBUG") == "1" and result.stderr.strip():
+            raise DeploymentError(f"命令失败：{describe(args)}（退出码 {result.returncode}）；已停止后续步骤\n"
+                                  f"[DEPLOY_DEBUG stderr]\n{result.stderr.strip()}")
+        hint = ""
+        if args[:2] == ["docker", "compose"]:
+            hint = ("；原始报错被隐藏以防密钥泄露，可手动执行 "
+                    "docker compose --env-file backend/.env -f docker-compose.yml config 查看，"
+                    "或 DEPLOY_DEBUG=1 重跑本命令透传 stderr")
+        raise DeploymentError(f"命令失败：{describe(args)}（退出码 {result.returncode}）；已停止后续步骤{hint}")
     return result.stdout
 
 
@@ -216,12 +234,55 @@ def snapshot(root, roots, archive):
 
 
 def load_images(root):
+    missing = [name for name in ("backend", "frontend")
+               if not (root / ("jianzirumian-%s.tar.gz" % name)).is_file()]
+    if missing:
+        raise DeploymentError("部署包缺少镜像产物：" + ", ".join("jianzirumian-%s.tar.gz" % n for n in missing)
+                              + "；部署包须由开发机 scripts/deploy-aliyun.sh save 生成，服务器端不构建镜像")
     for name in ("backend", "frontend"):
         run(["docker", "load", "-i", str(root / f"jianzirumian-{name}.tar.gz")])
+    # 架构守卫：开发机若用 compose build / 手动 docker build（未带 --platform）会产出 arm64 镜像，
+    # 在 amd64 ECS 上容器以 exec format error 崩溃，表现为 up --wait 退出码 1，此处提前给出明确归因。
+    host = run(["uname", "-m"]).strip()
+    expect = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(host, host)
+    for name in ("backend", "frontend"):
+        arch = run(["docker", "image", "inspect", "--format", "{{.Architecture}}",
+                    f"jianzirumian-{name}:latest"]).strip()
+        if arch != expect:
+            raise DeploymentError(f"镜像 jianzirumian-{name}:latest 架构为 {arch}，与宿主 {host}（期望 {expect}）不符；"
+                                  f"请在开发机执行 bash scripts/deploy-aliyun.sh build（固定 --platform linux/amd64）后重新 save/upload")
+
+
+def health_summary(project):
+    """只输出容器状态/健康度/退出码，不含环境与密钥，可安全回显给运维。"""
+    lines = []
+    for item in containers(project):
+        state = item["State"]
+        health = (state.get("Health") or {}).get("Status") or "无健康检查"
+        line = f"{service(item)}={state.get('Status')}/{health}"
+        if state.get("ExitCode"):
+            line += f"(退出码 {state['ExitCode']})"
+        lines.append(line)
+    return "，".join(lines) if lines else "无容器"
 
 
 def start(args):
-    run(args + ["up", "-d", "--no-build", "--wait", "--wait-timeout", "180"])
+    try:
+        run(args + ["up", "-d", "--no-build", "--wait", "--wait-timeout", "180"])
+    except DeploymentError as exc:
+        # --wait 会等健康检查通过；容器已 Running 但 unhealthy 时同样退出码 1，
+        # 裸退出码无法归因，这里补容器状态与就绪探针入口（/api/ready 只返回布尔检查项）。
+        detail = ""
+        if "-p" in args:
+            try:
+                detail = "\n容器状态：" + health_summary(args[args.index("-p") + 1])
+            except Exception:
+                detail = ""
+        raise DeploymentError(
+            f"{exc}{detail}\n"
+            "unhealthy 时逐项定位：curl -s http://127.0.0.1:8000/api/ready 、"
+            "curl -s http://127.0.0.1:8001/ready（看 database/schema/runtime/目录权限哪一项 false），"
+            "再 docker logs jianziruyang-agent --tail=100")
 
 
 def migrate(root, args, new, old_compose, old_env, bundle):

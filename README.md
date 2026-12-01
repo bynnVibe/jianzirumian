@@ -389,6 +389,16 @@ bash deploy-aliyun.sh server-update        # 加载新镜像 + 预检 + 重建�
 
 仅改 `.env`（不换镜像）时无需重新 upload：服务器编辑后 `server-start` 重新应用即可（单纯 `restart` 不更新容器环境）。
 
+**服务器端报错速查**
+
+- 在 ECS 上跑 `build / save / upload / all` 报 `open Dockerfile.backend: no such file`：这四个子命令**只能在开发机执行**（脚本已加前置校验并给出改用提示）；服务器部署包不含源码与 Dockerfile，只跑 `server-load / server-start / server-update`。
+- **服务器上所有裸 `docker compose` 命令都必须带 `--env-file backend/.env`**。部署包只把密钥放在 `backend/.env`，根目录没有 `.env`；漏掉该参数时连 `docker compose ps -a` 都会报 `required variable GRAFANA_ADMIN_PASSWORD is missing a value`——这是**读命令的插值报错，不是部署失败原因**（脚本内部始终带该参数）。嫌长可设别名：`alias dcompose='docker compose --env-file backend/.env'`，或直接用 `server-status` / `server-logs`。
+- `server-update` 报 `docker compose up（退出码 1）`：`up` 带 `--wait --wait-timeout 180`，**容器已 Running 但健康检查不过同样退出码 1**（`up -d --no-build` 不带 `--wait` 会显示一切正常，二者不矛盾）。脚本失败时已附容器状态/健康度，按此定位：① `curl -s http://127.0.0.1:8000/api/ready`、`curl -s http://127.0.0.1:8001/ready` 看 `database / schema / runtime / 目录权限` 哪一项为 `false`；② `docker logs jianziruyang-agent --tail=100`（写者锁被占、启动异常、目录不可写）；③ `docker inspect --format '{{.State.Health.Status}}' jianziruyang-agent`。
+- `server-update` 报 `docker compose config（退出码 1/15）`：才是插值/env_file 问题——`docker compose --env-file backend/.env -f docker-compose.yml config` 复核（缺 `GRAFANA_ADMIN_PASSWORD` 通常为退出码 15）；再 `docker images | grep -E 'jianzirumian|redis|prometheus|grafana'` 看基础镜像是否齐全（redis/prometheus/grafana 需拉取，DaoCloud 源失效会 pull 失败）。
+- 报错只有 `docker compose（退出码 1）`、没有子命令也没有取证提示：说明服务器上还是**旧版 `deploy_runtime.py`**。`DEPLOY_DEBUG=1` 与失败取证是新版能力，需先把 `scripts/deploy-aliyun.sh`、`scripts/deploy_runtime.py` 传到服务器（`upload` 会一并传，或手动 scp 到部署目录与 `scripts/`），再 `DEPLOY_DEBUG=1 bash deploy-aliyun.sh server-update` 透传原始 stderr。
+- 镜像架构不符（开发机用 `compose build` 或手动 `docker build` 未带 `--platform` 会产出 arm64）：`server-update` 加载镜像后会校验架构并明确报错；用 `bash scripts/deploy-aliyun.sh build`（固定 `--platform linux/amd64`）重建后重新 save/upload。
+- `tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.FinderInfo'`：macOS 手工 tar 写入的扩展属性，Linux 侧无害可忽略；用脚本 `save` 打包（`COPYFILE_DISABLE=1`）即不会出现。
+
 **对外访问：公网 IP → 域名 HTTPS**
 
 compose 所有端口默认回环，公网流量由**宿主 Nginx** 反代回环 `127.0.0.1:5173`（证书放宿主、容器不申请）。先用公网 IP + 80 验证，再绑域名上 HTTPS，容器与 compose 全程不动：

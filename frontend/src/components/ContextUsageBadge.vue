@@ -17,10 +17,10 @@
       <span class="ctx-pct">{{ pctText }}</span>
     </button>
 
-    <!-- 明细弹层：总占比 + 分段堆叠条 + 各段占窗口比例 -->
+    <!-- 明细弹层：只放上下文组成——总占比 + 分段堆叠条 + 非零段占窗口比例 + 压缩余量 -->
     <div v-if="open" class="ctx-pop" @click.stop>
       <div class="ctx-pop-head">
-        <span>上下文用量</span>
+        <span>上下文组成</span>
         <button class="ctx-pop-close" title="关闭" @click="open = false">×</button>
       </div>
       <template v-if="usage.has_data">
@@ -30,7 +30,7 @@
         </div>
         <div class="ctx-pop-bar">
           <i
-            v-for="seg in usage.segments"
+            v-for="seg in visibleSegments"
             :key="seg.segment"
             :style="{ width: barWidth(seg), background: segColor(seg.segment) }"
           />
@@ -43,41 +43,25 @@
             :title="tick.title"
           />
         </div>
-        <div class="ctx-pop-ticks">
-          <span v-for="tick in ticks" :key="tick.key" class="ctx-tick-label" :class="tick.key">
-            <i />{{ tick.label }}
-          </span>
+        <div class="ctx-pop-ticks" :title="ticks.map((t) => t.title).join('；')">
+          {{ ticks.map((t) => t.label).join(' · ') }}
         </div>
         <div class="ctx-pop-legend">
-          <div v-for="seg in usage.segments" :key="seg.segment" class="ctx-legend-row">
+          <div v-for="seg in visibleSegments" :key="seg.segment" class="ctx-legend-row">
             <i class="ctx-dot" :style="{ background: segColor(seg.segment) }" />
             <span class="ctx-legend-label">{{ seg.label }}</span>
+            <span class="ctx-legend-tok">{{ fmtK(seg.tokens) }}</span>
             <span class="ctx-legend-pct">{{ windowPct(seg) }}</span>
           </div>
+          <p v-if="!visibleSegments.length" class="ctx-pop-empty">本轮各段占用均不足 1 token</p>
         </div>
         <div class="ctx-pop-meta">
-          <div class="ctx-meta-row">
-            <span>历史工具结果</span>
-            <strong>{{ fmtK(usage.tool_result_tokens || 0) }}</strong>
-          </div>
           <div class="ctx-meta-row">
             <span>距自动压缩（{{ fmtK(thresholds.auto) }}）</span>
             <strong>{{ headroomText }}</strong>
           </div>
-          <div class="ctx-meta-row">
-            <span>单轮输出上限</span>
-            <strong>{{ fmtK(thresholds.output_cap) }}</strong>
-          </div>
-          <div v-if="usage.last_compact" class="ctx-meta-row">
-            <span>最近压缩</span>
-            <strong>{{ compactLabel(usage.last_compact) }}</strong>
-          </div>
-          <div v-if="usage.auto_fail_streak" class="ctx-meta-row warn">
-            <span>自动压缩连续失败</span>
-            <strong>{{ usage.auto_fail_streak }} 次（≥3 次升级兜底压缩）</strong>
-          </div>
         </div>
-        <div class="ctx-pop-foot">{{ fmtK(usage.context_window) }} 上下文窗口 · 四层压缩</div>
+        <p v-if="generating" class="ctx-pop-note">本轮生成中，结束后自动更新</p>
       </template>
       <p v-else class="ctx-pop-empty">暂无上下文记录<br>发起一次问答后即可看到各段占用占比</p>
     </div>
@@ -86,13 +70,16 @@
 
 <script setup>
 // 对话窗口上下文用量缩略图：默认浓缩为输入框旁的环形水位徽章，
-// 点击展开明细弹层（总占比 / 分段堆叠条 / 各语义段占窗口比例）。
+// 点击展开明细弹层（总占比 / 分段堆叠条 / 非零段占窗口比例 / 距自动压缩余量）。
 // 数据源：GET /chat/sessions/{id}/context-usage（最近一次真实请求的 segment 构成，
 // 与管理员/个人面板同口径：按最终生成调用真实 prompt_tokens 分摊）。
+// 刷新时机由本组件自持：done 事件到达即刷新（后端此时已 flush 本轮 segment），
+// 生成结束（含停止/出错，无 done）再兜底刷新一次。
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { getSessionContextUsage } from '@/api'
+import { useChatStore } from '@/stores/chat'
 import {
-  DEFAULT_THRESHOLDS, mergeThresholds, buildTicks, compactLabel,
+  DEFAULT_THRESHOLDS, mergeThresholds, buildTicks,
   headroomText as headroomTextOf, fmtTok as fmtK,
 } from '@/utils/contextTokens'
 
@@ -124,6 +111,7 @@ const EMPTY = {
 
 const usage = ref({ ...EMPTY })
 const open = ref(false)
+const store = useChatStore()
 
 const CIRC = 2 * Math.PI * 14
 
@@ -131,6 +119,12 @@ const thresholds = computed(() => mergeThresholds(usage.value.thresholds))
 // 三条刻度：微压缩进入 20K / 自动压缩 95K / 兜底压缩 119K（按窗口比例定位）
 const ticks = computed(() => buildTicks(usage.value.context_window, usage.value.thresholds))
 const headroomText = computed(() => headroomTextOf(usage.value.headroom_to_auto))
+// 只展示真正占用窗口的段：零值段（未启用知识检索/联网/记忆等）不进图例与堆叠条，
+// 避免十几行 0.0% 淹没实际组成
+const visibleSegments = computed(() =>
+  (usage.value.segments || []).filter((s) => Number(s.tokens) > 0),
+)
+const generating = computed(() => store.isGenerating)
 
 const pctText = computed(() => (usage.value.has_data ? `${usage.value.used_pct}%` : '--'))
 const dashArray = computed(() => {
@@ -160,17 +154,24 @@ function barWidth(seg) {
   return `${Math.min(100, (seg.tokens / w) * 100)}%`
 }
 
+let loading = false
 async function load() {
   if (!props.sessionId) {
     usage.value = { ...EMPTY }
     return
   }
+  if (loading) return
+  loading = true
+  const sid = props.sessionId
   try {
-    const res = await getSessionContextUsage(props.sessionId)
-    usage.value = { ...EMPTY, ...(res.data || {}) }
+    const res = await getSessionContextUsage(sid)
+    // 期间切了会话则丢弃本次结果，避免把上一个会话的水位画到当前窗口
+    if (sid === props.sessionId) usage.value = { ...EMPTY, ...(res.data || {}) }
   } catch (e) {
     // 用量展示属辅助信息：拉取失败保持空概览，不打断输入区
-    usage.value = { ...EMPTY }
+    if (sid === props.sessionId) usage.value = { ...EMPTY }
+  } finally {
+    loading = false
   }
 }
 
@@ -185,6 +186,15 @@ watch(() => props.sessionId, () => {
   open.value = false
   load()
 }, { immediate: true })
+// 本轮回答落定即刷新：done 到达时后端已按真实 prompt_tokens flush 过 segment，
+// 不必等 end_trace（它要等后台摘要/记忆任务收尾，会让徽章滞后一轮）
+watch(() => store.pendingDone, (d) => {
+  if (d && (!d.session_id || d.session_id === props.sessionId)) load()
+})
+// 兜底：停止/出错轮次没有 done，生成结束后仍刷新一次
+watch(() => store.isGenerating, (v) => {
+  if (!v) load()
+})
 watch(open, (v) => {
   if (v) document.addEventListener('click', onDocClick)
   else document.removeEventListener('click', onDocClick)
@@ -298,31 +308,13 @@ defineExpose({ refresh: load })
 .ctx-tick.auto { background: #b4620a; }
 .ctx-tick.full { background: #c0392b; }
 .ctx-pop-ticks {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 10px;
-  margin-bottom: 10px;
-}
-.ctx-tick-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
   font-size: 11px;
   color: var(--color-text-secondary);
+  margin-bottom: 10px;
 }
-.ctx-tick-label i {
-  width: 2px;
-  height: 9px;
-  border-radius: 1px;
-  background: #6b7280;
-  display: block;
-}
-.ctx-tick-label.auto i { background: #b4620a; }
-.ctx-tick-label.full i { background: #c0392b; }
 .ctx-pop-meta {
   border-top: 1px dashed var(--color-border);
   padding-top: 9px;
-  margin-bottom: 10px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -341,12 +333,11 @@ defineExpose({ refresh: load })
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
-.ctx-meta-row.warn strong { color: #c0392b; }
 .ctx-pop-legend {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 .ctx-legend-row {
   display: flex;
@@ -364,17 +355,22 @@ defineExpose({ refresh: load })
   color: var(--color-text);
   flex: 1;
 }
+.ctx-legend-tok {
+  color: var(--color-text);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
 .ctx-legend-pct {
   color: var(--color-text-secondary);
   font-variant-numeric: tabular-nums;
+  min-width: 44px;
+  text-align: right;
 }
-.ctx-pop-foot {
-  border-top: 1px dashed var(--color-border);
-  padding-top: 9px;
+.ctx-pop-note {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: var(--color-text-secondary);
   text-align: center;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--color-text);
 }
 .ctx-pop-empty {
   font-size: 12.5px;

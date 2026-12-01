@@ -537,20 +537,29 @@ def transcript_path(session_id: str, user_id: str = "") -> Optional[Path]:
     return d / "transcript.jsonl" if d else None
 
 
-def _transcript_events(session) -> list:
+def _transcript_events(session, conn=None) -> list:
     """把会话投影为 Claude Code 风格 JSONL 事件序列（确定性 uuid，供追加去重）。
 
     用户/助手消息各一行（type=user/assistant，message.content 为纯文本）；
     工具调用从 tool_calls 表投影为 tool_use/tool_result 两行（content 为块数组，
     含工具名/入参/出参/状态），挂在其所属助手消息之后。meta 携带权限与轮次元数据。
+
+    conn 可注入（迁移期全局连接尚未建立，直接用传入连接查询，避免递归重入）。
     """
     sid = getattr(session, "session_id", "")
     msgs = getattr(session, "messages", []) or []
     tool_rows = []
+    sql = ("SELECT id, message_id, tool_name, input_json, output_json, status, created_at"
+           " FROM tool_calls WHERE session_id = ? ORDER BY created_at")
     try:
-        tool_rows = db.query(
-            "SELECT id, message_id, tool_name, input_json, output_json, status, created_at"
-            " FROM tool_calls WHERE session_id = ? ORDER BY created_at", (sid,))
+        if conn is not None:
+            # init_db 持 _lock（非重入）期间调用本函数时，走 db.query→get_conn
+            # 会再次抢同一把锁而永久自死锁，必须用注入连接直查。
+            cur = conn.execute(sql, (sid,))
+            cols = [c[0] for c in cur.description]
+            tool_rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        else:
+            tool_rows = db.query(sql, (sid,))
     except Exception:
         tool_rows = []
     tools_by_msg: dict = {}
@@ -601,7 +610,7 @@ def _transcript_events(session) -> list:
     return events
 
 
-def write_transcript(session) -> bool:
+def write_transcript(session, conn=None) -> bool:
     """短期记忆 · transcript：Claude Code 风格 JSONL 只读黑匣子（append-only）。
 
     每行一个 JSON 事件（用户消息/助手回复/工具调用与结果 + uuid/parentUuid/
@@ -609,6 +618,9 @@ def write_transcript(session) -> bool:
     uuid 集合，只追加缺失事件（不重写、不压缩、不丢细节）；文件缺失时从 DB
     全量重建一次。压缩链（micro/auto/Compaction）只改读时投影与摘要，不改写
     此文件。旧 transcript.md 保留为归档不再更新。返回是否落盘。
+
+    conn 可注入：迁移期（init_db 持非重入 _lock）必须传入，否则投影 tool_calls
+    时经 db.query→get_conn 重入该锁会永久阻塞启动。
     """
     sid = getattr(session, "session_id", "")
     uid = getattr(session, "user_id", "") or "legacy"
@@ -627,7 +639,7 @@ def write_transcript(session) -> bool:
                 seen.add(u)
                 last_uuid = u
     new_lines = []
-    for ev in _transcript_events(session):
+    for ev in _transcript_events(session, conn=conn):
         if ev["uuid"] in seen:
             last_uuid = ev["uuid"]
             continue
@@ -1124,7 +1136,8 @@ def migrate_taxonomy_v3(conn):
                 use_knowledge=bool(m.get("use_knowledge")), use_search=bool(m.get("use_search")),
                 is_realtime=bool(m.get("is_realtime")), interrupted=bool(m.get("interrupted")))
                 for m in m_rows]
-            write_transcript(SimpleNamespace(session_id=sid, user_id=uid, messages=msgs))
+            write_transcript(SimpleNamespace(session_id=sid, user_id=uid, messages=msgs),
+                             conn=conn)
         logger.info("记忆静态/动态双轨迁移完成（memory_taxonomy_v3）: %s", base)
     except Exception as e:
         logger.warning("记忆双轨迁移失败（忽略，DB 镜像仍生效）: %s", e)

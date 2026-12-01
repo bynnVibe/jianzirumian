@@ -82,8 +82,22 @@ check_docker() {
     info "Docker 版本: $(docker --version)"
 }
 
+# build/save/upload/all 只能在开发机（源码仓库）执行：服务器部署包不含源码与 Dockerfile，
+# 在 ECS 上跑 build 会得到 buildkit 的 "open Dockerfile.backend: no such file" 裸报错。
+require_source_repo() {
+    if [ ! -f "$PROJECT_DIR/Dockerfile.backend" ] || [ ! -f "$PROJECT_DIR/Dockerfile.frontend" ]; then
+        err "当前目录不是源码仓库（缺少 Dockerfile.backend / Dockerfile.frontend）。"
+        err "build / save / upload / all 只能在开发机执行；服务器端请改用："
+        err "  bash deploy-aliyun.sh server-load     # 加载部署包内镜像"
+        err "  bash deploy-aliyun.sh server-start    # 首次启动"
+        err "  bash deploy-aliyun.sh server-update   # 加载新镜像并更新"
+        exit 1
+    fi
+}
+
 cmd_build() {
     check_docker
+    require_source_repo
 
     echo ""
     info "=========================================="
@@ -139,6 +153,7 @@ cmd_build() {
 
 cmd_save() {
     check_docker
+    require_source_repo
 
     echo ""
     info "=========================================="
@@ -200,6 +215,7 @@ cmd_save() {
 }
 
 cmd_upload() {
+    require_source_repo
     echo ""
     info "=========================================="
     info "  上传部署包到阿里云服务器"
@@ -251,6 +267,9 @@ cmd_upload() {
     info "上传部署包 + 部署辅助文件（同一连接、单过程完成，大文件可能需要几分钟）..."
     scp "${SSH_MUX[@]}" "$DEPLOY_PACKAGE" "${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}/"
     scp "${SSH_MUX[@]}" "$PROJECT_DIR/scripts/deploy-aliyun.sh" "${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}/scripts/"
+    # server_runtime() 在脚本同目录找 deploy_runtime.py；scripts/ 副本也须带上，否则服务器侧
+    # bash scripts/deploy-aliyun.sh server-* 会报「缺少部署保护程序」。
+    scp "${SSH_MUX[@]}" "$PROJECT_DIR/scripts/deploy_runtime.py" "${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}/scripts/"
     log "上传完成（部署包与辅助文件已在同一过程传完）"
 
     echo ""
