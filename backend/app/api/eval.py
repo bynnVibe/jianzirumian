@@ -50,6 +50,19 @@ class CaseCreate(BaseModel):
     # Agent 用例扩展：期望工具序列（有序）与期望结果描述
     expected_tools: List[str] = []
     expected_outcome: str = ""
+    # 结构化 Agent 规格（schema_version=2）：提供即校验；缺省保持 v1 兼容
+    agent_spec: Optional[dict] = None
+    origin: str = "manual"
+
+
+class CaseUpdate(BaseModel):
+    question: Optional[str] = None
+    expected_keywords: Optional[List[str]] = None
+    reference_answer: Optional[str] = None
+    expected_source: Optional[str] = None
+    expected_tools: Optional[List] = None
+    expected_outcome: Optional[str] = None
+    agent_spec: Optional[dict] = None
 
 
 class CaseImportItem(BaseModel):
@@ -57,10 +70,25 @@ class CaseImportItem(BaseModel):
     expected_keywords: Optional[List[str]] = []
     reference_answer: Optional[str] = ""
     expected_source: Optional[str] = ""
+    # Agent 字段：批量导入不再丢失（与单条创建同口径校验）
+    expected_tools: Optional[List] = []
+    expected_outcome: Optional[str] = ""
+    agent_spec: Optional[dict] = None
+    origin: Optional[str] = "manual"
 
 
 class CaseImport(BaseModel):
     cases: List[CaseImportItem]
+
+
+class DatasetUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    lifecycle: Optional[str] = None   # draft | published | archived
+
+
+class DatasetPublish(BaseModel):
+    note: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -97,11 +125,19 @@ async def list_datasets(_admin: dict = Depends(require_ops)):
         case_count = db.query_one(
             "SELECT COUNT(*) AS c FROM eval_cases WHERE dataset_id = ?", (d["id"],)
         )["c"]
+        # last_run 按评测集类型路由：agent → agent_eval_runs（此前只查 RAG 表导致恒空）
+        kind = d.get("kind") or "rag"
+        run_table = "agent_eval_runs" if kind == "agent" else "eval_runs"
         last_run = db.query_one(
-            "SELECT id, status, started_at, finished_at, summary FROM eval_runs"
+            f"SELECT id, status, started_at, finished_at, summary FROM {run_table}"
             " WHERE dataset_id = ? ORDER BY started_at DESC LIMIT 1",
             (d["id"],),
         )
+        if last_run:
+            try:
+                last_run["summary"] = json.loads(last_run.get("summary") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                last_run["summary"] = {}
         result.append({
             **d,
             "case_count": case_count,
@@ -128,8 +164,8 @@ async def create_dataset(body: DatasetCreate, _admin: dict = Depends(require_ops
 
 @router.delete("/datasets/{dataset_id}")
 async def delete_dataset(dataset_id: str, _admin: dict = Depends(require_ops)):
-    """删除评测集（级联删除用例、运行与结果）"""
-    row = db.query_one("SELECT id FROM eval_datasets WHERE id = ?", (dataset_id,))
+    """删除评测集（级联删除用例、运行与结果；Agent 集合同时清理轨迹结果/版本/动态指标）"""
+    row = db.query_one("SELECT id, kind FROM eval_datasets WHERE id = ?", (dataset_id,))
     if not row:
         raise HTTPException(status_code=404, detail="评测集不存在")
     _guard_tool_dataset(dataset_id)
@@ -139,10 +175,80 @@ async def delete_dataset(dataset_id: str, _admin: dict = Depends(require_ops)):
     for rid in run_ids:
         db.execute("DELETE FROM eval_results WHERE run_id = ?", (rid,))
     db.execute("DELETE FROM eval_runs WHERE dataset_id = ?", (dataset_id,))
+    # Agent 评测链路级联（此前只清 RAG 表，遗留孤儿数据）
+    agent_run_ids = [r["id"] for r in db.query(
+        "SELECT id FROM agent_eval_runs WHERE dataset_id = ?", (dataset_id,))]
+    for rid in agent_run_ids:
+        result_ids = [r["id"] for r in db.query(
+            "SELECT id FROM agent_eval_results WHERE run_id = ?", (rid,))]
+        for res_id in result_ids:
+            db.execute("DELETE FROM agent_eval_metric_results"
+                       " WHERE owner_kind = 'agent_result' AND owner_id = ?", (res_id,))
+            db.execute("DELETE FROM agent_eval_evidence"
+                       " WHERE owner_kind = 'agent_result' AND owner_id = ?", (res_id,))
+            db.execute("DELETE FROM agent_eval_reviews"
+                       " WHERE owner_kind = 'agent_result' AND owner_id = ?", (res_id,))
+        db.execute("DELETE FROM agent_eval_results WHERE run_id = ?", (rid,))
+    db.execute("DELETE FROM agent_eval_runs WHERE dataset_id = ?", (dataset_id,))
+    db.execute("DELETE FROM eval_dataset_versions WHERE dataset_id = ?", (dataset_id,))
     db.execute("DELETE FROM eval_cases WHERE dataset_id = ?", (dataset_id,))
     db.execute("DELETE FROM eval_case_candidates WHERE dataset_id = ?", (dataset_id,))
     db.execute("DELETE FROM eval_datasets WHERE id = ?", (dataset_id,))
     return {"success": True, "message": "评测集已删除"}
+
+
+@router.put("/datasets/{dataset_id}")
+async def update_dataset(dataset_id: str, body: DatasetUpdate,
+                         _admin: dict = Depends(require_ops)):
+    """编辑评测集名称/描述/生命周期（draft/published/archived）。"""
+    row = db.query_one("SELECT * FROM eval_datasets WHERE id = ?", (dataset_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="评测集不存在")
+    _guard_tool_dataset(dataset_id)
+    name = (body.name if body.name is not None else row["name"]).strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="评测集名称不能为空")
+    desc = (body.description if body.description is not None else row["description"]).strip()
+    lifecycle = row.get("lifecycle") or "draft"
+    if body.lifecycle is not None:
+        if body.lifecycle not in ("draft", "published", "archived"):
+            raise HTTPException(status_code=400, detail="lifecycle 非法（draft/published/archived）")
+        lifecycle = body.lifecycle
+    db.execute("UPDATE eval_datasets SET name=?, description=?, lifecycle=? WHERE id=?",
+               (name, desc, lifecycle, dataset_id))
+    return {"success": True,
+            "dataset": db.query_one("SELECT * FROM eval_datasets WHERE id = ?", (dataset_id,))}
+
+
+@router.post("/datasets/{dataset_id}/publish")
+async def publish_dataset(dataset_id: str, body: Optional[DatasetPublish] = None,
+                          admin: dict = Depends(require_ops)):
+    """发布 Agent 评测集不可变版本（全量用例规格校验，缺口返回 400 明细）。"""
+    from app.services import agent_eval_store
+    try:
+        result = agent_eval_store.publish_dataset_version(
+            dataset_id, admin, body.note if body else "")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, **result}
+
+
+@router.get("/datasets/{dataset_id}/versions")
+async def list_dataset_versions(dataset_id: str, _admin: dict = Depends(require_ops)):
+    """评测集发布版本历史（不可变快照清单）。"""
+    from app.services import agent_eval_store
+    return {"success": True, "versions": agent_eval_store.list_dataset_versions(dataset_id)}
+
+
+@router.get("/dataset-versions/{version_id}")
+async def get_dataset_version(version_id: str, _admin: dict = Depends(require_ops)):
+    """发布版本详情（含冻结用例快照）。"""
+    from app.services import agent_eval_store
+    data = agent_eval_store.get_dataset_version(version_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="评测集版本不存在")
+    data.pop("cases_json", None)
+    return {"success": True, "version": data}
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +264,19 @@ def _case_to_dict(row: dict) -> dict:
         d["expected_tools"] = json.loads(d.get("expected_tools") or "[]")
     except (json.JSONDecodeError, TypeError):
         d["expected_tools"] = []
+    try:
+        d["agent_spec"] = json.loads(d.get("agent_spec") or "{}")
+    except (json.JSONDecodeError, TypeError):
+        d["agent_spec"] = {}
     return d
+
+
+def _validate_spec_or_400(spec: dict, question: str, reference: str) -> dict:
+    from app.services import agent_eval_store
+    try:
+        return agent_eval_store.validate_agent_spec(spec, question, reference)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("/datasets/{dataset_id}/cases")
@@ -182,20 +300,71 @@ async def create_case(dataset_id: str, body: CaseCreate, _admin: dict = Depends(
     if not question:
         raise HTTPException(status_code=400, detail="用例问题不能为空")
     case_id = _new_id()
+    spec_json, schema_version = "{}", 1
+    expected_tools = body.expected_tools or []
+    if body.agent_spec:
+        spec = _validate_spec_or_400(body.agent_spec, question, body.reference_answer or "")
+        spec_json = json.dumps(spec, ensure_ascii=False)
+        schema_version = 2
+        expected_tools = spec.get("expected_tools") or []
+    origin = body.origin if body.origin in ("manual", "badcase", "llm_gen", "log_mining", "import") else "manual"
     db.execute(
         "INSERT INTO eval_cases (id, dataset_id, question, expected_keywords,"
-        " reference_answer, expected_source, expected_tools, expected_outcome, created_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?)",
+        " reference_answer, expected_source, expected_tools, expected_outcome, created_at,"
+        " agent_spec, schema_version, origin)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             case_id, dataset_id, question,
             json.dumps(body.expected_keywords or [], ensure_ascii=False),
             body.reference_answer or "", body.expected_source or "",
-            json.dumps(body.expected_tools or [], ensure_ascii=False),
+            json.dumps(expected_tools, ensure_ascii=False),
             body.expected_outcome or "", _now(),
+            spec_json, schema_version, origin,
         ),
     )
     row = db.query_one("SELECT * FROM eval_cases WHERE id = ?", (case_id,))
     return {"success": True, "case": _case_to_dict(row)}
+
+
+@router.put("/cases/{case_id}")
+async def update_case(case_id: str, body: CaseUpdate, _admin: dict = Depends(require_ops)):
+    """编辑用例（含 Agent 规格升级/修订；已发布版本快照不受影响）。"""
+    row = db.query_one("SELECT * FROM eval_cases WHERE id = ?", (case_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="用例不存在")
+    _guard_tool_dataset(row["dataset_id"])
+    question = (body.question if body.question is not None else row["question"]).strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="用例问题不能为空")
+    reference = (body.reference_answer if body.reference_answer is not None
+                 else row["reference_answer"])
+    keywords = (json.dumps(body.expected_keywords, ensure_ascii=False)
+                if body.expected_keywords is not None else row["expected_keywords"])
+    source = (body.expected_source if body.expected_source is not None
+              else row["expected_source"])
+    outcome = (body.expected_outcome if body.expected_outcome is not None
+               else row["expected_outcome"])
+    tools_json = (json.dumps(body.expected_tools, ensure_ascii=False)
+                  if body.expected_tools is not None else row["expected_tools"])
+    spec_json = row.get("agent_spec") or "{}"
+    schema_version = int(row.get("schema_version") or 1)
+    if body.agent_spec is not None:
+        if body.agent_spec:
+            spec = _validate_spec_or_400(body.agent_spec, question, reference)
+            spec_json = json.dumps(spec, ensure_ascii=False)
+            schema_version = 2
+            tools_json = json.dumps(spec.get("expected_tools") or [], ensure_ascii=False)
+        else:
+            spec_json, schema_version = "{}", 1  # 显式清空 → 回退 v1
+    db.execute(
+        "UPDATE eval_cases SET question=?, expected_keywords=?, reference_answer=?,"
+        " expected_source=?, expected_tools=?, expected_outcome=?, agent_spec=?,"
+        " schema_version=? WHERE id=?",
+        (question[:500], keywords, reference[:2000], source[:200], tools_json,
+         outcome[:500], spec_json, schema_version, case_id),
+    )
+    updated = db.query_one("SELECT * FROM eval_cases WHERE id = ?", (case_id,))
+    return {"success": True, "case": _case_to_dict(updated)}
 
 
 @router.delete("/cases/{case_id}")
@@ -220,24 +389,63 @@ async def import_cases(dataset_id: str, body: CaseImport, _admin: dict = Depends
 
     params = []
     imported = 0
-    for c in body.cases:
+    for idx, c in enumerate(body.cases):
         question = (c.question or "").strip()
         if not question:
             continue
+        spec_json, schema_version = "{}", 1
+        tools = c.expected_tools or []
+        if c.agent_spec:
+            try:
+                spec = _validate_spec_or_400(c.agent_spec, question, c.reference_answer or "")
+            except HTTPException as e:
+                raise HTTPException(status_code=400,
+                                    detail=f"第 {idx + 1} 条用例规格非法：{e.detail}")
+            spec_json = json.dumps(spec, ensure_ascii=False)
+            schema_version = 2
+            tools = spec.get("expected_tools") or []
+        origin = c.origin if c.origin in ("manual", "badcase", "llm_gen", "log_mining", "import") else "import"
         params.append((
             _new_id(), dataset_id, question,
             json.dumps(c.expected_keywords or [], ensure_ascii=False),
-            c.reference_answer or "", c.expected_source or "", _now(),
+            c.reference_answer or "", c.expected_source or "",
+            json.dumps(tools, ensure_ascii=False), c.expected_outcome or "",
+            spec_json, schema_version, origin, _now(),
         ))
         imported += 1
     if not params:
         raise HTTPException(status_code=400, detail="没有有效的用例（question 均为空）")
     db.executemany(
         "INSERT INTO eval_cases (id, dataset_id, question, expected_keywords,"
-        " reference_answer, expected_source, created_at) VALUES (?,?,?,?,?,?,?)",
+        " reference_answer, expected_source, expected_tools, expected_outcome,"
+        " agent_spec, schema_version, origin, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         params,
     )
     return {"success": True, "imported": imported, "message": f"已导入 {imported} 条用例"}
+
+
+@router.get("/datasets/{dataset_id}/cases/export")
+async def export_cases(dataset_id: str, _admin: dict = Depends(require_ops)):
+    """导出用例 JSON（含 Agent 规格，可直接用于批量导入往返）。"""
+    if not db.query_one("SELECT id FROM eval_datasets WHERE id = ?", (dataset_id,)):
+        raise HTTPException(status_code=404, detail="评测集不存在")
+    rows = db.query("SELECT * FROM eval_cases WHERE dataset_id = ? ORDER BY created_at, rowid",
+                    (dataset_id,))
+    cases = []
+    for r in rows:
+        d = _case_to_dict(r)
+        cases.append({
+            "question": d["question"],
+            "expected_keywords": d["expected_keywords"],
+            "reference_answer": d.get("reference_answer") or "",
+            "expected_source": d.get("expected_source") or "",
+            "expected_tools": d["expected_tools"],
+            "expected_outcome": d.get("expected_outcome") or "",
+            "agent_spec": d["agent_spec"] or None,
+            "origin": d.get("origin") or "manual",
+        })
+    return {"success": True, "dataset_id": dataset_id, "cases": cases, "total": len(cases)}
 
 
 @router.post("/datasets/{dataset_id}/cases/from-feedback")
@@ -316,6 +524,8 @@ class CandidateApprove(BaseModel):
     expected_keywords: Optional[List[str]] = None
     expected_source: Optional[str] = None
     review_note: str = ""
+    # Agent 结构化规格：审核时补标/修订（提供即校验，入集升级 schema_version=2）
+    agent_spec: Optional[dict] = None
 
 
 class CandidateReject(BaseModel):
@@ -400,6 +610,45 @@ async def batch_approve_candidates(body: CandidateBatchApprove, admin: dict = De
 
 
 # ---------------------------------------------------------------------------
+# 自动构建：周期任务配置（日志挖掘 / LLM 基于知识库生成）+ 运行状态
+# ---------------------------------------------------------------------------
+class AutoBuildConfig(BaseModel):
+    mining_enabled: bool = True
+    kb_gen_enabled: bool = False
+    kb_id: str = ""
+    dataset_id: str = ""        # KB 生成目标评测集（缺省用「自动生成候选集」）
+    count: int = 5
+    interval_seconds: int = 3600
+
+
+@router.get("/auto-build")
+async def get_auto_build(_admin: dict = Depends(require_ops)):
+    """自动构建生效配置 + 运行状态（上次运行/待审数/积压配对数）。"""
+    from app.services import testset_builder
+    return {"success": True, "config": testset_builder.auto_config(),
+            "status": testset_builder.auto_status()}
+
+
+@router.post("/auto-build")
+async def save_auto_build(body: AutoBuildConfig, admin: dict = Depends(require_ops)):
+    """保存自动构建配置（下一轮心跳即生效，无需重启）。"""
+    from app.services import testset_builder
+    try:
+        cfg = testset_builder.save_auto_config(body.model_dump(), admin)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, "config": cfg, "status": testset_builder.auto_status()}
+
+
+@router.post("/auto-build/run")
+async def run_auto_build(_admin: dict = Depends(require_ops)):
+    """立即跑一轮自动构建（与周期任务同一入口，产出仍进待审池）。"""
+    from app.services import testset_builder
+    result = await testset_builder.run_auto_round()
+    return {"success": True, "result": result, "status": testset_builder.auto_status()}
+
+
+# ---------------------------------------------------------------------------
 # BadCase 分析框架（多源收集 / 归因 / 转用例闭环 / 标记）
 # ---------------------------------------------------------------------------
 class BadCaseToCase(BaseModel):
@@ -408,6 +657,12 @@ class BadCaseToCase(BaseModel):
     reference_answer: Optional[str] = None
     expected_keywords: Optional[List[str]] = None
     expected_source: Optional[str] = None
+    agent_spec: Optional[dict] = None   # Agent 源转候选时的结构化规格（审核可再编辑）
+
+
+class BadCaseRetest(BaseModel):
+    tags: List[str]
+    dataset_id: str = ""
 
 
 class BadCaseMark(BaseModel):
@@ -420,14 +675,15 @@ async def list_badcases(
     status: str = Query(""),
     category: str = Query(""),
     source_type: str = Query(""),
+    domain: str = Query(""),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     _admin: dict = Depends(require_ops),
 ):
-    """BadCase 列表（过滤+分页+分类/状态计数；返回前脱敏）。"""
+    """BadCase 列表（过滤+分页+分类/状态计数；返回前脱敏；domain 区分 RAG/Agent）。"""
     from app.services import badcase
     return {"success": True,
-            **badcase.list_badcases(status, category, source_type, limit, offset)}
+            **badcase.list_badcases(status, category, source_type, limit, offset, domain)}
 
 
 @router.post("/badcases/{badcase_id}/analyze")
@@ -444,11 +700,22 @@ async def analyze_badcase(badcase_id: str, _admin: dict = Depends(require_ops)):
 @router.post("/badcases/{badcase_id}/to-case")
 async def badcase_to_case(badcase_id: str, body: BadCaseToCase,
                           admin: dict = Depends(require_ops)):
-    """转评测用例（origin=badcase，可编辑参考答案）→ 用户跑回归 → 自动复现判定。"""
+    """转评测用例：RAG 源直入草稿用例；Agent 源转候选待审核（参考答案必须补标）。"""
     from app.services import badcase
     try:
         result = badcase.to_case(badcase_id, body.dataset_id, admin,
                                  body.model_dump(exclude_none=True, exclude={"dataset_id"}))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, **result}
+
+
+@router.post("/badcases/retest-by-tags")
+async def badcase_retest_by_tags(body: BadCaseRetest, admin: dict = Depends(require_ops)):
+    """按标签专项复测：复制匹配用例快照到新草稿集并发起 Agent 运行（不改原发布集）。"""
+    from app.services import badcase
+    try:
+        result = await badcase.retest_by_tags(body.tags, admin, body.dataset_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"success": True, **result}
@@ -739,6 +1006,10 @@ class AgentRunCreate(BaseModel):
     dataset_id: str
     match_mode: str = "superset"    # strict | unordered | subset | superset
     args_match: bool = False
+    dataset_version_id: str = ""    # 发布版本快照（缺省=当前草稿，历史轨迹集兼容运行）
+    profile_version_id: str = ""    # 评估器组合发布版本（缺省=核心组合默认）
+    budget: Optional[dict] = None   # {max_agent_calls, max_judge_calls, max_minutes}
+    mode: str = "react"             # react | plan_execute
 
 
 class AgentTraceEvaluate(BaseModel):
@@ -749,11 +1020,14 @@ class AgentTraceEvaluate(BaseModel):
 
 @router.post("/agent/runs")
 async def start_agent_run(body: AgentRunCreate, admin: dict = Depends(require_ops)):
-    """发起 Agent 离线评测（kind=agent 评测集逐用例真实运行，立即返回 run_id）。"""
+    """发起 Agent 离线评测（v2：版本快照/组合/预算冻结，立即返回 run_id）。"""
     from app.services import agent_eval
     try:
         run_id = agent_eval.start_agent_run(
-            body.dataset_id, admin, body.match_mode, body.args_match)
+            body.dataset_id, admin, body.match_mode, body.args_match,
+            dataset_version_id=body.dataset_version_id,
+            profile_version_id=body.profile_version_id,
+            budget=body.budget, mode=body.mode)
     except evaluation.ConcurrentRunError as e:
         return JSONResponse(status_code=409,
                             content={"code": "agent_eval_in_progress", "message": str(e)})
@@ -762,12 +1036,87 @@ async def start_agent_run(body: AgentRunCreate, admin: dict = Depends(require_op
     return {"success": True, "run_id": run_id, "status": "running"}
 
 
+@router.post("/agent/runs/{run_id}/cancel")
+async def cancel_agent_run(run_id: str, _admin: dict = Depends(require_ops)):
+    """请求取消：停止派发并取消可取消任务；已发出的供应商调用不可撤销。"""
+    from app.services import agent_eval
+    try:
+        return {"success": True, **agent_eval.cancel_run(run_id)}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/agent/runs/{run_id}/retry")
+async def retry_agent_run(run_id: str, admin: dict = Depends(require_ops)):
+    """显式重试：仅未完成用例，新运行关联基线，不覆盖原结果。"""
+    from app.services import agent_eval
+    try:
+        new_id = agent_eval.retry_run(run_id, admin)
+    except evaluation.ConcurrentRunError as e:
+        return JSONResponse(status_code=409,
+                            content={"code": "agent_eval_in_progress", "message": str(e)})
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, "run_id": new_id, "base_run_id": run_id, "status": "running"}
+
+
 @router.get("/agent/runs")
 async def list_agent_runs(dataset_id: str = Query(""), _admin: dict = Depends(require_ops)):
     """Agent 评测运行历史（含 summary 与进度计数）。"""
     from app.services import agent_eval
     runs = agent_eval.list_runs(dataset_id)
     return {"success": True, "runs": runs, "total": len(runs)}
+
+
+@router.get("/agent/runs/compare")
+async def compare_agent_runs(base_id: str = Query(...), target_id: str = Query(...),
+                             _admin: dict = Depends(require_ops)):
+    """同集基线对比：逐例差异 + 版本漂移检测（漂移时拒绝静默直接比较）。"""
+    from app.services import agent_eval
+    base = agent_eval.get_run(base_id)
+    target = agent_eval.get_run(target_id)
+    if not base or not target:
+        raise HTTPException(status_code=404, detail="对比运行不存在")
+    b_run, t_run = base["run"], target["run"]
+    bs = b_run.get("snapshot") or {}
+    ts = t_run.get("snapshot") or {}
+    drift = []
+    if b_run["dataset_id"] != t_run["dataset_id"]:
+        drift.append("评测集不同")
+    if (b_run.get("dataset_version_id") or "") != (t_run.get("dataset_version_id") or ""):
+        drift.append("数据集版本不同（草稿与发布或不同发布版本不可直接比较）")
+    if bs.get("cases_hash") and ts.get("cases_hash") and bs["cases_hash"] != ts["cases_hash"]:
+        drift.append("用例内容指纹不同")
+    if bs.get("prompt_hash") and ts.get("prompt_hash") and bs["prompt_hash"] != ts["prompt_hash"]:
+        drift.append("被测 Prompt 不同（实验变量，报告需明确变化项）")
+    judge_mixed = (b_run.get("profile_version_id") or "") != (t_run.get("profile_version_id") or "")
+    if judge_mixed:
+        drift.append("评估器组合/裁判版本不同（须同版裁判复评两边后再比较）")
+    b_map = {r["case_id"]: r for r in base["results"]}
+    t_map = {r["case_id"]: r for r in target["results"]}
+
+    def _slim(r):
+        if not r:
+            return None
+        return {"status": r.get("status"), "exec_status": r.get("exec_status"),
+                "answer": (r.get("answer") or "")[:500],
+                "gate": (r.get("gate") or {}).get("verdict"),
+                "metrics": {m["metric"]: m.get("score") for m in r.get("metrics") or []}}
+
+    cases = []
+    for cid in dict.fromkeys(list(b_map) + list(t_map)):
+        b, t = b_map.get(cid), t_map.get(cid)
+        bm = {m["metric"]: m.get("score") for m in (b or {}).get("metrics") or []}
+        tm = {m["metric"]: m.get("score") for m in (t or {}).get("metrics") or []}
+        deltas = {m: round(tm[m] - bm[m], 4) for m in sorted(set(bm) & set(tm))
+                  if bm[m] is not None and tm[m] is not None}
+        cases.append({"case_id": cid, "question": (t or b).get("question") or "",
+                      "base": _slim(b), "target": _slim(t), "metric_deltas": deltas,
+                      "only_in": "" if b and t else ("base" if b else "target")})
+    return {"success": True, "comparable": not drift, "drift": drift,
+            "base": {"id": base_id, "status": b_run["status"], "summary": b_run["summary"]},
+            "target": {"id": target_id, "status": t_run["status"], "summary": t_run["summary"]},
+            "cases": cases}
 
 
 @router.get("/agent/runs/{run_id}")
@@ -790,7 +1139,7 @@ async def list_agent_online(
     """在线 Agent 评测：近窗口聚合 + 明细（返回前脱敏）。"""
     from app.services import agent_eval
     agg = agent_eval.aggregate(days)
-    listing = agent_eval.list_online(limit, offset)
+    listing = agent_eval.list_online(limit, offset, days)
     return {"success": True, "aggregate": agg, **listing}
 
 
@@ -808,12 +1157,195 @@ async def evaluate_agent_trace(trace_id: str, body: Optional[AgentTraceEvaluate]
     return {"success": True, **result}
 
 
+@router.get("/agent/datasets/{dataset_id}/preflight")
+async def agent_preflight(dataset_id: str, version_id: str = Query(""),
+                          profile_version_id: str = Query(""),
+                          _admin: dict = Depends(require_ops)):
+    """任务发起前预检查：字段/证据就绪问题 + 预计调用数（预算确认依据）。"""
+    from app.services import agent_eval_metrics as aem
+    from app.services import agent_eval_store as store
+    ds = db.query_one("SELECT * FROM eval_datasets WHERE id = ?", (dataset_id,))
+    if not ds:
+        raise HTTPException(status_code=404, detail="评测集不存在")
+    if (ds.get("kind") or "rag") != "agent":
+        raise HTTPException(status_code=400, detail="该评测集不是 Agent 类型")
+    if version_id:
+        version = store.get_dataset_version(version_id)
+        if not version or version.get("dataset_id") != dataset_id:
+            raise HTTPException(status_code=400, detail="发布版本不存在或不属于该评测集")
+        cases = version.get("cases") or []
+    else:
+        cases = [dict(c) for c in db.query(
+            "SELECT * FROM eval_cases WHERE dataset_id = ? ORDER BY created_at, rowid",
+            (dataset_id,))]
+    problems = []
+    for c in cases:
+        issues = store.publish_readiness(c)
+        if issues:
+            problems.append({"case_id": c.get("id"), "question": c.get("question") or "",
+                             "issues": issues})
+    if profile_version_id:
+        pv = store.get_profile_version(profile_version_id)
+        if not pv:
+            raise HTTPException(status_code=400, detail="评估器组合发布版本不存在")
+        profile_config = pv.get("config") or {}
+    else:
+        profile_config = aem.DEFAULT_PROFILE
+    selected = set(profile_config.get("metrics") or [])
+    # 裁判调用估算（correctness/要点一次裁判产两指标；规划两项各一次）
+    judge_metrics = {"correctness", "behavior_boundary", "safety_compliance",
+                     "task_completion", "tool_correctness", "argument_correctness",
+                     "step_efficiency", "trajectory_judge", "plan_quality",
+                     "plan_adherence", "contextual_precision", "contextual_recall"}
+    per_case = len(selected & judge_metrics)
+    return {"success": True, "case_count": len(cases), "ready": not problems,
+            "problems": problems, "profile_metrics": sorted(selected),
+            "estimated_calls": {"agent": len(cases), "judge": len(cases) * per_case},
+            "note": "估算为裁判调用上限口径；实际以运行预算计账为准"}
+
+
+@router.get("/agent/metrics")
+async def agent_metric_registry(_admin: dict = Depends(require_ops)):
+    """评估器注册表（输入要求/方向/阈值/必测）+ 三套组合模板。"""
+    from app.services import agent_eval_metrics as aem
+    return {"success": True, "registry": aem.REGISTRY,
+            "core": aem.CORE_METRICS, "process": aem.PROCESS_METRICS,
+            "retrieval": aem.RETRIEVAL_METRICS, "default_profile": aem.DEFAULT_PROFILE}
+
+
+class AgentProfileCreate(BaseModel):
+    name: str
+    description: str = ""
+    config: dict
+
+
+class AgentProfileUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    config: Optional[dict] = None
+
+
+@router.get("/agent/profiles")
+async def list_agent_profiles(_admin: dict = Depends(require_ops)):
+    from app.services import agent_eval_store as store
+    return {"success": True, "profiles": store.list_profiles()}
+
+
+@router.post("/agent/profiles")
+async def create_agent_profile(body: AgentProfileCreate, admin: dict = Depends(require_ops)):
+    from app.services import agent_eval_store as store
+    try:
+        row = store.create_profile(body.name, body.description, body.config, admin)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, "profile": {**row, "config": json.loads(row["config"] or "{}")}}
+
+
+@router.put("/agent/profiles/{profile_id}")
+async def update_agent_profile(profile_id: str, body: AgentProfileUpdate,
+                               admin: dict = Depends(require_ops)):
+    from app.services import agent_eval_store as store
+    try:
+        row = store.update_profile(profile_id, body.model_dump(exclude_none=True), admin)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, "profile": {**row, "config": json.loads(row["config"] or "{}")}}
+
+
+@router.delete("/agent/profiles/{profile_id}")
+async def delete_agent_profile(profile_id: str, _admin: dict = Depends(require_ops)):
+    from app.services import agent_eval_store as store
+    try:
+        store.delete_profile(profile_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True}
+
+
+@router.post("/agent/profiles/{profile_id}/publish")
+async def publish_agent_profile(profile_id: str, admin: dict = Depends(require_ops)):
+    """组合发布后不可原地改变；修订需再发布新版本。"""
+    from app.services import agent_eval_store as store
+    try:
+        return {"success": True, **store.publish_profile(profile_id, admin)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/agent/profile-versions/{version_id}")
+async def get_agent_profile_version(version_id: str, _admin: dict = Depends(require_ops)):
+    from app.services import agent_eval_store as store
+    row = store.get_profile_version(version_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="组合版本不存在")
+    return {"success": True, "version": row}
+
+
+class AgentReviewCreate(BaseModel):
+    owner_kind: str = "agent_result"   # agent_result | agent_online
+    owner_id: str
+    metric: str
+    new_score: float
+    reason: str
+
+
+@router.post("/agent/reviews")
+async def add_agent_review(body: AgentReviewCreate, admin: dict = Depends(require_ops)):
+    """追加式人工复核：记录原分/新分/理由/人员，不覆盖自动结果。"""
+    from app.services import agent_eval_store as store
+    if body.owner_kind not in ("agent_result", "agent_online"):
+        raise HTTPException(status_code=400, detail="无效复核对象类型")
+    try:
+        review = store.add_review(body.owner_kind, body.owner_id, body.metric,
+                                  body.new_score, body.reason,
+                                  admin.get("username") or admin.get("id") or "")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, "review": review}
+
+
+class AgentOnlineConfigUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    sample_rate: Optional[float] = None
+    max_per_round: Optional[int] = None
+
+
+@router.get("/agent/online/config")
+async def get_agent_online_config(_admin: dict = Depends(require_ops)):
+    from app.services import agent_eval
+    return {"success": True, "config": agent_eval.agent_online_config()}
+
+
+@router.put("/agent/online/config")
+async def update_agent_online_config(body: AgentOnlineConfigUpdate,
+                                     _admin: dict = Depends(require_ops)):
+    """在线采样配置（展示与执行同一口径）；重新启用从当前时间生效，不回扫历史。"""
+    from app.services import agent_eval
+    from app.services.config_manager import runtime_config
+    prev_enabled = agent_eval.agent_online_enabled()
+    if body.enabled is not None:
+        runtime_config.set("agent_online_eval_enabled", bool(body.enabled))
+        if body.enabled and not prev_enabled:
+            runtime_config.set("agent_online_eval_since", _now())
+    if body.sample_rate is not None:
+        if not 0.0 <= body.sample_rate <= 1.0:
+            raise HTTPException(status_code=400, detail="采样率必须在 0~1 范围")
+        runtime_config.set("agent_online_sample_rate", float(body.sample_rate))
+    if body.max_per_round is not None:
+        if not 1 <= body.max_per_round <= 50:
+            raise HTTPException(status_code=400, detail="单轮上限必须在 1~50 范围")
+        runtime_config.set("agent_online_max_per_round", int(body.max_per_round))
+    return {"success": True, "config": agent_eval.agent_online_config()}
+
+
 # ---------------------------------------------------------------------------
 # Prompt / Skill 专项评测（静态断言 + Rubric 打分 + A/B + 优化上线）
 # ---------------------------------------------------------------------------
 class PromptSkillEvalCreate(BaseModel):
     target_type: str            # prompt | skill
     target_id: str = ""         # skill 时为技能 id；prompt 固定 system_prompt
+    baseline_run_id: str = ""   # 关联完整 Agent 回归基线运行（快速 A/B 不代替回归结论）
+    candidate_run_id: str = ""  # 关联候选实验运行
 
 
 class PromptSkillABCreate(BaseModel):
@@ -848,7 +1380,8 @@ async def create_prompt_skill_eval(body: PromptSkillEvalCreate, admin: dict = De
     owner_id = admin.get("id") or ""
     try:
         eval_id = prompt_skill_eval.start_evaluation(
-            body.target_type, body.target_id, owner_id, admin
+            body.target_type, body.target_id, owner_id, admin,
+            baseline_run_id=body.baseline_run_id, candidate_run_id=body.candidate_run_id
         )
     except prompt_skill_eval.ConcurrentEvalError as e:
         return JSONResponse(status_code=409,

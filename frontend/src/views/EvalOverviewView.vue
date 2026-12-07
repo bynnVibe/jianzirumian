@@ -31,6 +31,7 @@
             </svg>
             刷新
           </button>
+          <button v-if="domain === 'rag' && tab === 'datasets'" class="tool-btn" @click="openAutoBuild">自动构建</button>
           <button v-if="domain === 'rag' && tab === 'datasets'" class="tool-btn" @click="openCandidates(null)">候选审核</button>
           <button v-if="domain === 'rag' && tab === 'datasets'" class="btn-primary-btn" @click="openCreateDataset">＋ 新建评测集</button>
           <button v-else-if="domain === 'rag' && tab === 'evaluators'" class="btn-primary-btn" @click="openCreateEvaluator">＋ 新建评估器</button>
@@ -364,15 +365,18 @@
         <p class="empty-hint">工具评测集由工具版本声明自动派生，不支持手动增删用例；全部用例通过后工具进入「工具注册表」（工具治理中心 /tools 查看）。</p>
       </template>
 
-      <!-- ============ Agent 评测域 ============ -->
+      <!-- ============ Agent 评测域（六工作区） ============ -->
       <template v-else>
-        <AgentEvalPanel v-if="tab === 'trajectory'" />
+        <AgentDatasetsPanel v-if="tab === 'datasets'" @go-tasks="switchTab('tasks')" />
+        <AgentProfilesPanel v-else-if="tab === 'evaluators'" />
+        <AgentTasksPanel v-else-if="tab === 'tasks'" />
         <AgentOnlinePanel v-else-if="tab === 'online'" />
+        <EvalBadCases v-else-if="tab === 'badcases'" domain="agent" />
         <section v-else class="workbench-section agent-pse">
           <div class="workbench-head">
             <div>
               <span class="workbench-title">Prompt / Skill 专项评测工作台</span>
-              <span class="workbench-sub">静态断言 + Rubric 多维打分 + A/B 行为对比 · Agent 组件级评测，已整合在本页，无需跳转</span>
+              <span class="workbench-sub">静态断言 + Rubric 多维打分 + A/B 行为对比（非完整 Agent 回归）· 可关联完整回归基线/候选运行</span>
             </div>
             <button class="tool-btn" @click="goPromptSkill">独立页面打开</button>
           </div>
@@ -386,6 +390,7 @@
       v-if="candidatesTarget"
       :dataset-id="candidatesTarget.id"
       :dataset-name="candidatesTarget.name"
+      :domain="(candidatesTarget.kind || 'rag') === 'agent' ? 'agent' : 'rag'"
       @close="candidatesTarget = null"
       @changed="loadDatasets"
     />
@@ -417,13 +422,70 @@
           </div>
         </template>
         <template v-else>
-          <p class="modal-sub">从线上对话日志挖掘真实问答对（use_knowledge 且回答非空），新增配对 ≥ 20 才触发；LLM 转为候选写入待审池（origin=log_mining）。</p>
+          <p class="modal-sub">从线上对话日志挖掘真实问答对（use_knowledge、回答非空且未中断），新增配对 ≥ {{ autoMinPairs }} 才触发；LLM 转为候选写入待审池（origin=log_mining，同一条日志不重复入池）。</p>
           <div class="modal-actions">
             <button class="outline-btn" @click="buildTarget = null">关闭</button>
             <button class="btn-primary-btn" :disabled="building" @click="doMine">{{ building ? '挖掘中…' : '立即挖掘' }}</button>
           </div>
         </template>
         <p v-if="buildMsg" class="build-msg" :class="{ ok: buildOk }">{{ buildMsg }}</p>
+      </div>
+    </div>
+
+    <!-- 自动构建测评集：周期任务配置（全局，不属于单个评测集） -->
+    <div v-if="showAutoBuild" class="modal-overlay" @click.self="showAutoBuild = false">
+      <div class="modal-box">
+        <h3 class="modal-title">自动构建测评集</h3>
+        <p class="modal-sub">后台按间隔自动产出候选（日志挖掘 / LLM 基于知识库生成），全部写入待审池，审核通过后才入集。开关与间隔保存后无需重启即生效。</p>
+        <div v-if="autoLoading" class="mini-loading">加载中…</div>
+        <template v-else>
+          <label class="auto-source">
+            <input type="checkbox" v-model="autoForm.miningEnabled" />
+            <span>日志挖掘<em>线上真实知识问答（排除中断回答），新增配对 ≥ {{ autoMinPairs }} 才触发</em></span>
+          </label>
+          <label class="auto-source">
+            <input type="checkbox" v-model="autoForm.kbGenEnabled" />
+            <span>LLM 基于知识库生成<em>按知识库内容自动出题，需选定知识库</em></span>
+          </label>
+          <template v-if="autoForm.kbGenEnabled">
+            <label class="field">
+              <span class="field-label">知识库 <em>*</em></span>
+              <select class="input" v-model="autoForm.kbId">
+                <option value="" disabled>选择知识库</option>
+                <option v-for="kb in knowledgeBases" :key="kb.id" :value="kb.id">{{ kb.name }}</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">写入评测集</span>
+              <select class="input" v-model="autoForm.datasetId">
+                <option value="">自动生成候选集（缺省）</option>
+                <option v-for="d in ragDatasets" :key="d.id" :value="d.id">{{ d.name }}</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">每轮生成数量</span>
+              <input class="input" type="number" min="1" max="20" v-model.number="autoForm.count" />
+            </label>
+          </template>
+          <label class="field">
+            <span class="field-label">运行间隔（秒，60 ~ 86400）</span>
+            <input class="input" type="number" min="60" max="86400" step="60" v-model.number="autoForm.intervalSeconds" />
+          </label>
+          <div class="auto-status">
+            <span class="tag-chip" :class="{ muted: !autoAnyEnabled }">{{ autoAnyEnabled ? '已启用' : '已停用' }}</span>
+            <span class="tag-chip muted">待审 {{ autoStatus.pending_count ?? 0 }}</span>
+            <span class="tag-chip muted">积压配对 {{ autoStatus.backlog_pairs ?? 0 }}</span>
+            <span class="tag-chip muted">上次运行 {{ autoLastRunText }}</span>
+          </div>
+          <p v-if="autoLastOutput" class="modal-sub">{{ autoLastOutput }}</p>
+          <p v-if="autoStatus.error" class="modal-sub warn">上次运行异常：{{ autoStatus.error }}</p>
+          <div class="modal-actions">
+            <button class="outline-btn" @click="showAutoBuild = false">关闭</button>
+            <button class="outline-btn" :disabled="autoRunning || !autoAnyEnabled" @click="doAutoRun">{{ autoRunning ? '运行中…' : '立即运行一轮' }}</button>
+            <button class="btn-primary-btn" :disabled="autoSaving || (autoForm.kbGenEnabled && !autoForm.kbId)" @click="doAutoSave">{{ autoSaving ? '保存中…' : '保存配置' }}</button>
+          </div>
+        </template>
+        <p v-if="autoMsg" class="build-msg" :class="{ ok: autoOk }">{{ autoMsg }}</p>
       </div>
     </div>
 
@@ -525,13 +587,16 @@ import { useRouter, useRoute } from 'vue-router'
 import PromptSkillEval from '@/components/PromptSkillEval.vue'
 import EvalBadCases from '@/components/eval/EvalBadCases.vue'
 import EvalCandidates from '@/components/eval/EvalCandidates.vue'
-import AgentEvalPanel from '@/components/eval/AgentEvalPanel.vue'
 import AgentOnlinePanel from '@/components/eval/AgentOnlinePanel.vue'
+import AgentDatasetsPanel from '@/components/eval/AgentDatasetsPanel.vue'
+import AgentProfilesPanel from '@/components/eval/AgentProfilesPanel.vue'
+import AgentTasksPanel from '@/components/eval/AgentTasksPanel.vue'
 import {
   listEvalDatasets, createEvalDataset, deleteEvalDataset,
   listEvalEvaluators, createEvalEvaluator, updateEvalEvaluator, deleteEvalEvaluator,
   startEvalRun, getEvalRun, listAllEvalRuns, getObsOnlineEval,
   generateEvalCandidates, mineEvalCandidates, listKnowledgeBases,
+  getEvalAutoBuild, saveEvalAutoBuild, runEvalAutoBuild,
 } from '@/api'
 
 const router = useRouter()
@@ -546,8 +611,11 @@ const RAG_TABS = [
   { key: 'badcases', label: 'BadCase 分析' },
 ]
 const AGENT_TABS = [
-  { key: 'trajectory', label: '轨迹评测' },
-  { key: 'online', label: '在线轨迹' },
+  { key: 'datasets', label: '评测集' },
+  { key: 'evaluators', label: '评估器组合' },
+  { key: 'tasks', label: '评估任务' },
+  { key: 'online', label: '在线评估' },
+  { key: 'badcases', label: 'BadCase 与复核' },
   { key: 'prompt-skill', label: 'Prompt · Skill' },
 ]
 const TOOL_TABS = [
@@ -556,12 +624,15 @@ const TOOL_TABS = [
 const RAG_KEYS = RAG_TABS.map((t) => t.key)
 const AGENT_KEYS = AGENT_TABS.map((t) => t.key)
 const TOOL_KEYS = TOOL_TABS.map((t) => t.key)
+// 旧 Agent 深链兼容：trajectory → tasks（任务/历史入口）
+const AGENT_TAB_ALIAS = { trajectory: 'tasks' }
 
 function resolveDomain(q) { return q === 'agent' || q === 'tool' ? q : 'rag' }
 function resolveTab(dom, q) {
   const keys = dom === 'agent' ? AGENT_KEYS : dom === 'tool' ? TOOL_KEYS : RAG_KEYS
-  const def = dom === 'agent' ? 'trajectory' : 'datasets'
-  return keys.includes(q) ? q : def
+  const def = dom === 'agent' ? 'datasets' : 'datasets'
+  const normalized = dom === 'agent' ? (AGENT_TAB_ALIAS[q] || q) : q
+  return keys.includes(normalized) ? normalized : def
 }
 
 const domain = ref(resolveDomain(route.query.domain))
@@ -585,7 +656,7 @@ function syncQuery() {
 function switchDomain(d) {
   if (domain.value === d) return
   domain.value = d
-  tab.value = d === 'agent' ? 'trajectory' : 'datasets'
+  tab.value = 'datasets'
   keyword.value = ''
   syncQuery()
   if (d === 'tool') loadDatasets()
@@ -601,14 +672,17 @@ const headerSub = computed(() => {
     return '工具评测：管理员在聊天中 @tool 添加工具并通过只读样例测试后，自动按工具版本声明派生评测集并发起评测（真实调用 + 断言校验）。全部用例通过后工具进入「标准化工具注册表」；评测集不支持手动修改，可在详情页查看逐用例结果，或在此重新评测。'
   }
   if (domain.value === 'agent') {
-    return tab.value === 'trajectory'
-      ? 'Agent 轨迹评测（离线）：对 kind=agent 评测集逐用例真实运行 Agent，按 AgentEvals 轨迹匹配（严格 / 无序 / 子集 / 超集）与 DeepEval 六指标（任务完成 / 步骤效率 / 工具正确 / 参数正确 / 规划质量 / 规划遵循）+ 整体轨迹评分量化。'
-      : tab.value === 'online'
-        ? 'Agent 在线轨迹：后台按采样率对线上已结束的 chat Agent 轨迹自动评测（无参考六指标），质量均分回流可观测性并参与告警；支持手动评测指定 trace。文本已脱敏。'
-        : 'Prompt / Skill 组件级评测：静态断言 + Rubric 多维打分 + A/B 行为对比，据结果一键优化并上线，作为 Agent 域的动作 / 推理组件评测补充。'
+    return {
+      datasets: 'Agent 评测集：候选 → 人工审核 → 草稿 → 发布不可变版本。用例统一规格（参考答案 / 黄金证据 / 预期行为 / 工具约束 / 分类标签），支持导入导出与覆盖分布。修改已发布集生成新版本。',
+      evaluators: '评估器组合：企业知识问答核心组合（正确性 / 要点 / 忠实度 / 引用 / 边界 / 安全）+ 可选过程 / 检索组合。声明输入要求、评分方向、阈值与裁判配置；组合发布后不可原地改变。',
+      tasks: '评估任务：选发布数据集 → 选组合与裁判 → 预检查 → 确认预算 → 发起。配置冻结快照、预算 / 取消 / 恢复、动态门禁报告（PASS/FAIL/INCONCLUSIVE）、自动 / 人工双口径与同集基线对比。',
+      online: 'Agent 在线评估：按服务端真实采样率 / 上限对线上已结束 chat 轨迹评测（同一指标注册表与证据契约）。无人工标准不声称正确性评估；显示在线可评覆盖，不与离线黄金集通过率混算。文本已脱敏。',
+      badcases: 'BadCase 与复核：业务失败与裁判不可用 / 执行错误分开分类，根因标签建议附证据。Agent 失败回答转候选（参考答案须审核），修复验证 resolved/reproduced/inconclusive，按标签专项复测。文本已脱敏。',
+      'prompt-skill': 'Prompt / Skill 组件级评测：静态断言 + Rubric 多维打分 + 快速 A/B（非完整 Agent 回归），可关联完整回归基线 / 候选运行与版本发布记录。',
+    }[tab.value] || ''
   }
   return tab.value === 'datasets'
-    ? '问答回归 · Ragas：按评测集对问答主链路跑离线回归，量化忠实度 / 回答相关性 / 上下文精确率 / 召回率与 Hit@K / MRR 检索排名指标。支持 LLM 基于知识库生成、日志挖掘构建测试集（候选审核入集）。点击卡片进入详情。'
+    ? '问答回归 · Ragas：按评测集对问答主链路跑离线回归，量化忠实度 / 回答相关性 / 上下文精确率 / 召回率与 Hit@K / MRR 检索排名指标。支持 LLM 基于知识库生成、日志挖掘与周期自动构建测试集（候选审核入集）。点击卡片进入详情。'
     : tab.value === 'evaluators'
       ? '评估器：基于已有评测集构建评测工作流，可配置 DeepEval 风格指标（幻觉率 / GEval 准则评分）与 Hit@K 的 K，一键运行并在页内实时查看评测进度与逐用例结果。'
       : tab.value === 'online'
@@ -751,6 +825,8 @@ function openBuild(d) {
   buildMsg.value = ''
   buildOk.value = false
   if (!knowledgeBases.value.length) loadKnowledgeBases()
+  // 日志挖掘阈值读后端生效配置，不硬编码
+  if (!autoMetaLoaded) loadAutoBuild().catch(() => {})
 }
 
 async function loadKnowledgeBases() {
@@ -783,11 +859,14 @@ async function doMine() {
   buildOk.value = false
   try {
     const res = await mineEvalCandidates(buildTarget.value.id)
-    if (res.data.triggered) {
+    if (res.data.busy) {
+      buildMsg.value = '已有一轮挖掘在跑（周期任务或手动触发），请稍后再试。'
+    } else if (res.data.triggered) {
       buildOk.value = true
-      buildMsg.value = `日志挖掘触发：新增配对 ${res.data.pairs ?? 0} 条，生成候选 ${res.data.created ?? 0} 条，请在「候选审核」中查看。`
+      const skipped = res.data.skipped ?? 0
+      buildMsg.value = `日志挖掘触发：新增配对 ${res.data.pairs ?? 0} 条，生成候选 ${res.data.created ?? 0} 条${skipped ? `，去重跳过 ${skipped} 条` : ''}，请在「候选审核」中查看。`
     } else {
-      buildMsg.value = `新增配对不足（${res.data.pairs ?? 0} 条，阈值 ${res.data.min_pairs ?? 20}），本轮未触发挖掘。`
+      buildMsg.value = `新增配对不足（${res.data.pairs ?? 0} 条，阈值 ${res.data.min_pairs ?? autoMinPairs.value}），本轮未触发挖掘。`
     }
   } catch (e) {
     buildMsg.value = errMsg(e, '日志挖掘失败')
@@ -798,6 +877,115 @@ async function doMine() {
 
 function openCandidates(d) {
   candidatesTarget.value = d ? { id: d.id, name: d.name } : { id: '', name: '' }
+}
+
+// ---- 自动构建（周期任务配置 + 运行状态；全局生效，不绑定单个评测集） ----
+const showAutoBuild = ref(false)
+const autoLoading = ref(false)
+const autoSaving = ref(false)
+const autoRunning = ref(false)
+const autoMsg = ref('')
+const autoOk = ref(false)
+const autoStatus = ref({})
+const autoMinPairs = ref(20)
+let autoMetaLoaded = false
+const autoForm = reactive({
+  miningEnabled: true, kbGenEnabled: false, kbId: '', datasetId: '', count: 5, intervalSeconds: 3600,
+})
+const autoAnyEnabled = computed(() => autoForm.miningEnabled || autoForm.kbGenEnabled)
+const autoLastRunText = computed(() => {
+  const t = autoStatus.value.last_run_at || ''
+  return t ? t.replace('T', ' ').slice(0, 16) : '从未'
+})
+const autoLastOutput = computed(() => {
+  const r = autoStatus.value.last_result || {}
+  if (!r.enabled) return ''
+  const parts = []
+  if (r.mining) parts.push(`挖掘候选 ${r.mining.created ?? 0} 条${r.mining.triggered ? '' : '（未达量）'}`)
+  if (r.kb_gen) parts.push(`KB 生成候选 ${r.kb_gen.created ?? 0} 条`)
+  return parts.length ? `上次产出：${parts.join(' · ')}` : ''
+})
+
+function applyAutoConfig(cfg) {
+  autoForm.miningEnabled = !!cfg.mining_enabled
+  autoForm.kbGenEnabled = !!cfg.kb_gen_enabled
+  autoForm.kbId = cfg.kb_id || ''
+  autoForm.datasetId = cfg.dataset_id || ''
+  autoForm.count = cfg.count ?? 5
+  autoForm.intervalSeconds = cfg.interval_seconds ?? 3600
+  autoMinPairs.value = cfg.min_pairs ?? 20
+  autoMetaLoaded = true
+}
+
+async function loadAutoBuild() {
+  const res = await getEvalAutoBuild()
+  applyAutoConfig(res.data.config || {})
+  autoStatus.value = res.data.status || {}
+}
+
+async function openAutoBuild() {
+  showAutoBuild.value = true
+  autoMsg.value = ''
+  autoOk.value = false
+  autoLoading.value = true
+  if (!knowledgeBases.value.length) loadKnowledgeBases()
+  try {
+    await loadAutoBuild()
+  } catch (e) {
+    autoMsg.value = errMsg(e, '加载自动构建配置失败')
+  } finally {
+    autoLoading.value = false
+  }
+}
+
+async function doAutoSave() {
+  autoSaving.value = true
+  autoMsg.value = ''
+  autoOk.value = false
+  try {
+    const res = await saveEvalAutoBuild({ ...autoForm })
+    applyAutoConfig(res.data.config || {})
+    autoStatus.value = res.data.status || {}
+    autoOk.value = true
+    autoMsg.value = autoAnyEnabled.value
+      ? '配置已保存，后台心跳（≤ 30s）内按新开关与间隔生效，无需重启。'
+      : '配置已保存，自动构建已停用（手动构建与候选审核不受影响）。'
+  } catch (e) {
+    autoMsg.value = errMsg(e, '保存自动构建配置失败')
+  } finally {
+    autoSaving.value = false
+  }
+}
+
+async function doAutoRun() {
+  autoRunning.value = true
+  autoMsg.value = ''
+  autoOk.value = false
+  try {
+    const res = await runEvalAutoBuild()
+    autoStatus.value = res.data.status || {}
+    const r = res.data.result || {}
+    if (!r.enabled) {
+      autoMsg.value = '两个来源均未启用，本轮未执行。请先勾选来源并保存配置。'
+    } else {
+      const parts = []
+      if (r.mining) {
+        parts.push(r.mining.busy
+          ? '日志挖掘：上一轮仍在跑，本次跳过'
+          : r.mining.triggered
+            ? `日志挖掘：配对 ${r.mining.pairs ?? 0} 条 → 候选 ${r.mining.created ?? 0} 条`
+            : `日志挖掘：配对 ${r.mining.pairs ?? 0} 条未达阈值 ${r.mining.min_pairs ?? autoMinPairs.value}`)
+      }
+      if (r.kb_gen) parts.push(`KB 生成：候选 ${r.kb_gen.created ?? 0} 条`)
+      autoOk.value = !autoStatus.value.error
+      autoMsg.value = `本轮完成：${parts.join('；') || '无产出'}。请在「候选审核」中筛选通过后入集。`
+      if (autoStatus.value.error) autoMsg.value += ` 异常：${autoStatus.value.error}`
+    }
+  } catch (e) {
+    autoMsg.value = errMsg(e, '自动构建运行失败')
+  } finally {
+    autoRunning.value = false
+  }
 }
 
 // ---- 新建评测集 ----
@@ -1292,6 +1480,17 @@ function statusLabel(st) {
   background: #fdecea; color: #c0392b; border: 1px solid #f5c6c0;
 }
 .build-msg.ok { background: #e6f4ea; color: #2e7d46; border-color: #bfe0c8; }
+
+/* ---- 自动构建弹窗（来源勾选 + 运行状态） ---- */
+.auto-source {
+  display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-size: 12.5px;
+  color: var(--color-text); padding: 8px 10px; border: 1px solid var(--color-border);
+  border-radius: 9px; background: #fffdfa;
+}
+.auto-source input { accent-color: #2563eb; cursor: pointer; margin-top: 2px; }
+.auto-source span { display: flex; flex-direction: column; gap: 2px; font-weight: 600; }
+.auto-source em { font-style: normal; font-size: 11px; font-weight: 400; color: var(--color-text-secondary); line-height: 1.45; }
+.auto-status { display: flex; flex-wrap: wrap; gap: 6px; }
 
 /* ---- Agent 域 Prompt/Skill 嵌入（去掉工作台分隔线，作为页签主内容） ---- */
 .workbench-section.agent-pse { margin-top: 0; border-top: none; padding-top: 0; }

@@ -132,7 +132,7 @@ async function onHandle() {
   markNotified()
   await ackCurrent()
   if (cur?.id) {
-    router.push({ name: 'Gateway', query: { tab: 'security', event: cur.id } })
+    router.push({ name: 'Gateway', query: { tab: 'security', section: 'events', event: cur.id } })
   }
 }
 

@@ -7,6 +7,7 @@ import * as Vue from 'vue'
 import { renderToString } from '@vue/server-renderer'
 import MarkdownIt from 'markdown-it'
 import * as contextTokens from './contextTokens.js'
+import * as observabilityNavigation from './observabilityNavigation.js'
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8')
 const exists = (path) => existsSync(new URL(path, import.meta.url))
@@ -19,9 +20,18 @@ const business = {
 }
 
 // 编译真实组件，以模拟 API 和挂载钩子执行逻辑，再用 Vue 渲染；不依赖浏览器或网络。
-async function observationHarness(canOps = false, fail = false) {
+// query 为进入页面时的地址参数（三分区导航以 ?tab=&section= 为权威）。
+async function observationHarness(canOps = false, fail = false, query = {}, authExtra = {}) {
   const calls = []
-  let mounted
+  const pushes = []
+  const replaces = []
+  let mounted, activated
+  const route = Vue.reactive({ query: { ...query } })
+  // push/replace 都以「新对象」替换 query，模拟真实路由并触发 watch(() => route.query)
+  const router = {
+    push: (to) => { pushes.push(to); route.query = { ...to.query } },
+    replace: (to) => { replaces.push(to); route.query = { ...to.query } },
+  }
   const data = {
     getMyObservabilityMetrics: business,
     getObservabilityMetrics: {
@@ -38,8 +48,10 @@ async function observationHarness(canOps = false, fail = false) {
       security: { events_total: 0, pending: 0, unacked_alerts: 0, high: 0, critical: 0, tool_blocked: 0 },
       business: { counts: { sessions: 0, messages: 0, active_users: 0, uploads: 0, knowledge_bases: 0 } },
     },
-    getSkillReviews: null, getToolRoutingMetrics: null, getSedimentSuggestions: null,
+    getSkillReviews: { summary: { total: 0, rejected: 0, high_risk: 0, unsupported: 0 }, items: [] },
+    getToolRoutingMetrics: null, getSedimentSuggestions: null,
     getObsToolChains: { items: [] },
+    getMyContextOverview: null, getMyContextSessions: { sessions: [] },
   }
   const api = Object.fromEntries(Object.entries(data).map(([name, value]) => [name, async (...args) => {
     calls.push([name, ...args])
@@ -56,24 +68,46 @@ async function observationHarness(canOps = false, fail = false) {
     return `const ${name} = (modules[${JSON.stringify(source)}] || {}).default;`
   })
   const component = new Function('modules', `${code}\nreturn __component;`)({
-    vue: { ...Vue, onMounted: (fn) => { mounted = fn }, onActivated: () => {} },
-    '@/stores/auth': { useAuthStore: () => ({ canOps }) }, '@/api': api,
+    vue: { ...Vue, onMounted: (fn) => { mounted = fn }, onActivated: (fn) => { activated = fn } },
+    '@/stores/auth': { useAuthStore: () => ({ canOps, ...authExtra }) }, '@/api': api,
     // 上下文 Token 展示口径：用真实纯函数模块（span Token / 压缩标记 / 128K 量纲）
     '@/utils/contextTokens': contextTokens,
+    // 三分区导航契约：用真实模块，菜单/默认子项/needs/旧链接兼容都由它推导
+    '@/utils/observabilityNavigation': observabilityNavigation,
     // 查询缓存测试桩：直通 fetcher（不缓存），聚焦视图加载分支断言
     '@/stores/queryCache': { useQueryCacheStore: () => ({ versions: {}, cachedGet: (r, p, fetcher) => fetcher() }), TTL_MONITOR: 30000 },
-    'vue-router': { useRoute: () => Vue.reactive({ query: {} }), useRouter: () => ({ push() {} }) },
-    '@/components/observability/ObsDashboard.vue': { default: { name: 'ObsDashboard', props: ['metrics', 'monitor', 'loading', 'rangeLabel'], render: () => null } },
-    '@/components/observability/ObsLogs.vue': { default: { name: 'ObsLogs', render: () => null } },
+    'vue-router': { useRoute: () => route, useRouter: () => router },
+    // 自加载子组件以可断言文本桩替代：父视图只负责挂载/隐藏，不代它们取数
+    '@/components/observability/ObsDashboard.vue': { default: { name: 'ObsDashboard', props: ['section', 'metrics', 'monitor', 'loading', 'rangeLabel'], render() { return Vue.h('p', `DASH-${this.section}`) } } },
+    '@/components/observability/ObsLogs.vue': { default: { name: 'ObsLogs', render: () => Vue.h('p', 'LOGS-PANEL') } },
+    '@/components/observability/ObsAlerts.vue': { default: { name: 'ObsAlerts', render: () => Vue.h('p', 'ALERTS-PANEL') } },
+    '@/components/observability/ObsCachePanel.vue': { default: { name: 'ObsCachePanel', render: () => Vue.h('p', 'CACHE-PANEL') } },
   })
   const render = component.setup({}, { expose() {} })
   await mounted()
-  // onMounted 回调未 await loadAll：刷一轮事件循环确保首次加载完成（loading 复位）
-  await new Promise((resolve) => setImmediate(resolve))
+  // onMounted 回调未 await loadSection：刷一轮事件循环确保首次加载与 URL 规范化完成
+  const flush = () => new Promise((resolve) => setImmediate(resolve))
+  await flush()
   return {
     calls,
-    html: () => renderToString(Vue.createSSRApp({ render })),
+    pushes,
+    replaces,
+    route,
+    flush,
+    // KeepAlive 回页钩子（首次激活由 onMounted 负责，之后每次回页重验当前子项）
+    activate: async () => { activated(); await flush() },
+    // 外部地址变化（浏览器前进/后退、其他页面深链）
+    setQuery: async (next) => { route.query = { ...next }; await flush() },
+    // SSR 会保留模板注释（含技术词汇），断言前剥离，仅校验用户可见内容
+    html: async () => (await renderToString(Vue.createSSRApp({ render }))).replace(/<!--[\s\S]*?-->/g, ''),
     nodes: () => render({}, []),
+    button: (text) => findNode(render({}, []), (node) => node.type === 'button' && typeof node.children === 'string' && node.children.trim() === text),
+    click: async (text) => {
+      const node = findNode(render({}, []), (n) => n.type === 'button' && typeof n.children === 'string' && n.children.trim() === text)
+      assert.ok(node, `未找到按钮：${text}`)
+      node.props.onClick()
+      await flush()
+    },
   }
 }
 
@@ -203,30 +237,146 @@ test('普通用户只请求个人指标，渲染结果不包含技术视图', as
   assert.deepEqual(view.calls, [['getMyObservabilityMetrics', 7, 'days'], ['getMyObservabilityMetrics', 7, 'days']])
 })
 
-test('管理员和运维分支按当前 Tab 加载，保留全站指标与追踪入口', async () => {
+test('运维三分区：区域1 选模块、区域2 选子项、区域3 只呈现该项并按 needs 取数', async () => {
   const view = await observationHarness(true)
-  // 默认 DashBoard Tab：只拉指标与监控聚合，不再全量 Promise.all
+  // 默认 DashBoard / 指标概览：只拉指标与监控聚合，不再全量 Promise.all
   assert.deepEqual(view.calls.map(([name]) => name), ['getObservabilityMetrics', 'getObsMonitor'])
+  // 地址缺参数：用 replace 规范化，不产生多余历史记录
+  assert.deepEqual(view.replaces, [{ query: { tab: 'dashboard', section: 'cards' } }])
+  assert.deepEqual(view.pushes, [])
   let html = await view.html()
   assert.match(html, /Agent 可观测性/)
-  assert.match(html, /DashBoard/)
+  assert.match(html, /DashBoard \/ 指标概览/)
+  assert.match(html, /DASH-cards/)
   assert.doesNotMatch(html, /我的使用概览|业务功能使用情况/)
-  const clickTab = async (label) => {
-    const tab = findNode(view.nodes(), (node) => node.type === 'button' && typeof node.children === 'string' && node.children.trim() === label)
-    assert.ok(tab)
-    tab.props.onClick()
-    await new Promise((resolve) => setImmediate(resolve))
-    return view.html()
-  }
-  html = await clickTab('指标监控')
+  // 区域2 只列当前模块的子项，不混入其他模块
+  for (const label of ['指标概览', '对话趋势', '业务概况', '质量与安全概况', '模型调用资源']) assert.ok(html.includes(label), label)
+  assert.doesNotMatch(html, /实时告警分析|日志查询|工具路由分析/)
+  // 区域1 四个模块入口保留
+  for (const label of ['DashBoard', '日志记录', '指标监控', '链路追踪']) assert.ok(view.button(label), label)
+
+  await view.click('指标监控')
+  html = await view.html()
+  assert.match(html, /指标监控 \/ 实时告警分析/)
+  assert.match(html, /ALERTS-PANEL/)
+  assert.doesNotMatch(html, /Token 消耗|DASH-/)
+  // 告警面板自加载：父视图不代它取数
+  assert.deepEqual(view.calls.map(([name]) => name), ['getObservabilityMetrics', 'getObsMonitor'])
+  assert.deepEqual(view.pushes.at(-1), { query: { tab: 'metrics', section: 'alerts' } })
+  // 不适用全局区间的子项不显示「今日/近7天/近30天」
+  assert.equal(view.button('近30天'), undefined)
+
+  await view.click('性能指标')
+  html = await view.html()
   assert.match(html, /Token 消耗/)
-  html = await clickTab('链路追踪')
-  assert.match(html, /请求追踪/)
-  await new Promise((resolve) => setImmediate(resolve))
-  // 切过的 Tab 才拉对应数据：链路追踪补拉 traces 与工具链
-  const names = view.calls.map(([name]) => name)
+  assert.doesNotMatch(html, /网关安全事件|ALERTS-PANEL/)
+  assert.ok(view.button('近30天'))
+  assert.deepEqual(view.calls.at(-1), ['getObservabilityMetrics', 7, 'days', 0])
+
+  await view.click('安全指标')
+  html = await view.html()
+  assert.match(html, /网关安全事件/)
+  assert.match(html, /Skill 安全预审/)
+  assert.doesNotMatch(html, /Token 消耗/)
+  assert.ok(view.calls.map(([name]) => name).includes('getSkillReviews'))
+
+  await view.click('链路追踪')
+  html = await view.html()
+  assert.match(html, /链路追踪 \/ 请求追踪/)
+  assert.match(html, /请求追踪（Traces）/)
+  let names = view.calls.map(([name]) => name)
   assert.ok(names.includes('getObservabilityTraces'))
-  assert.ok(names.includes('getObsToolChains'))
+  // 未进入「工具调用链 / 工具路由分析」子项前不预取
+  assert.ok(!names.includes('getObsToolChains'))
+  assert.ok(!names.includes('getToolRoutingMetrics'))
+  await view.click('工具调用链')
+  assert.ok(view.calls.map(([name]) => name).includes('getObsToolChains'))
+  await view.click('工具路由分析')
+  names = view.calls.map(([name]) => name)
+  assert.ok(names.includes('getToolRoutingMetrics'))
+  assert.match(await view.html(), /链路追踪 \/ 工具路由分析/)
+
+  // 切回模块恢复该模块上次使用的子项
+  await view.click('DashBoard')
+  assert.match(await view.html(), /DASH-cards/)
+  assert.deepEqual(view.pushes.at(-1), { query: { tab: 'dashboard', section: 'cards' } })
+  // 日志记录由 ObsLogs 自加载，父视图不取数
+  const before = view.calls.length
+  await view.click('日志记录')
+  assert.match(await view.html(), /LOGS-PANEL/)
+  assert.equal(view.calls.length, before)
+})
+
+test('旧告警深链与非法参数规范化到合法子项，合法深链直达且只取所需资源', async () => {
+  const legacy = await observationHarness(true, false, { tab: 'metrics', focus: 'alerts' })
+  assert.deepEqual(legacy.calls, [])
+  assert.deepEqual(legacy.replaces, [{ query: { tab: 'metrics', section: 'alerts' } }])
+  assert.deepEqual(legacy.pushes, [])
+  assert.deepEqual(legacy.route.query, { tab: 'metrics', section: 'alerts' })
+  assert.match(await legacy.html(), /ALERTS-PANEL/)
+
+  const invalid = await observationHarness(true, false, { tab: 'nope', section: 'zzz' })
+  assert.deepEqual(invalid.replaces, [{ query: { tab: 'dashboard', section: 'cards' } }])
+  assert.deepEqual(invalid.calls.map(([name]) => name), ['getObservabilityMetrics', 'getObsMonitor'])
+
+  const partial = await observationHarness(true, false, { tab: 'metrics', section: 'nope' })
+  assert.deepEqual(partial.replaces, [{ query: { tab: 'metrics', section: 'alerts' } }])
+
+  const deep = await observationHarness(true, false, { tab: 'traces', section: 'tools' })
+  assert.deepEqual(deep.replaces, [])
+  assert.deepEqual(deep.pushes, [])
+  assert.deepEqual(deep.calls.map(([name]) => name), ['getObsToolChains'])
+  assert.match(await deep.html(), /链路追踪 \/ 工具调用链/)
+})
+
+test('外部地址变化驱动三分区，KeepAlive 回页重验当前子项', async () => {
+  const view = await observationHarness(true)
+  const initial = view.calls.length
+  await view.setQuery({ tab: 'metrics', section: 'cache' })
+  assert.match(await view.html(), /CACHE-PANEL/)
+  assert.equal(view.calls.length, initial)
+  await view.setQuery({ tab: 'metrics', section: 'performance' })
+  assert.match(await view.html(), /Token 消耗/)
+  assert.deepEqual(view.calls.at(-1), ['getObservabilityMetrics', 7, 'days', 0])
+  const before = view.calls.length
+  await view.activate() // 首次激活由 onMounted 负责，不重复取数
+  assert.equal(view.calls.length, before)
+  await view.activate() // 再次回页：重验当前子项（新鲜度由 queryCache 决定）
+  assert.equal(view.calls.length, before + 1)
+})
+
+test('「刷新当前项」只强制重取当前子项，自加载面板走组件自身刷新', async () => {
+  const view = await observationHarness(true, false, { tab: 'metrics', section: 'performance' })
+  assert.deepEqual(view.calls.map(([name]) => name), ['getObservabilityMetrics'])
+  await view.click('刷新当前项')
+  assert.deepEqual(view.calls.at(-1), ['getObservabilityMetrics', 7, 'days', 1])
+  const alerts = await observationHarness(true, false, { tab: 'metrics', section: 'alerts' })
+  await alerts.click('刷新当前项')
+  assert.deepEqual(alerts.calls, [])
+})
+
+test('运维切换时间区间只重取当前子项所需资源', async () => {
+  const view = await observationHarness(true, false, { tab: 'metrics', section: 'performance' })
+  await view.click('近30天')
+  assert.deepEqual(view.calls.at(-1), ['getObservabilityMetrics', 30, 'days', 1])
+  await view.click('今日')
+  // 「今日」由 range 决定口径，days 保留上次选择（切回「近7天」会显式重置）
+  assert.deepEqual(view.calls.at(-1), ['getObservabilityMetrics', 30, 'today', 1])
+  assert.match(await view.html(), /黄金信号（今日/)
+  await view.click('近7天')
+  assert.deepEqual(view.calls.at(-1), ['getObservabilityMetrics', 7, 'days', 1])
+})
+
+test('运维「我的上下文与记忆」「对话维度视图」子项复用个人模板且只取本人数据', async () => {
+  const auth = { isAuthenticated: true, isGuest: false }
+  const ctx = await observationHarness(true, false, { tab: 'metrics', section: 'my-context' }, auth)
+  assert.deepEqual(ctx.calls.map(([name]) => name), ['getMyContextOverview'])
+  const sessions = await observationHarness(true, false, { tab: 'traces', section: 'sessions' }, auth)
+  assert.deepEqual(sessions.calls.map(([name]) => name), ['getMyContextSessions'])
+  assert.match(await sessions.html(), /对话维度统一视图/)
+  // 其他子项不渲染个人上下文/对话面板
+  const perf = await observationHarness(true, false, { tab: 'metrics', section: 'performance' }, auth)
+  assert.doesNotMatch(await perf.html(), /我的上下文窗口与记忆概览|对话维度统一视图/)
 })
 
 test('普通用户加载失败不显示技术错误原文', async () => {

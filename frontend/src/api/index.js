@@ -1747,6 +1747,28 @@ export function batchApproveEvalCandidates(ids) {
   return api.post('/eval/candidates/batch-approve', { ids })
 }
 
+/** 自动构建配置 + 运行状态（周期任务：日志挖掘 / LLM 基于知识库生成） */
+export function getEvalAutoBuild() {
+  return api.get('/eval/auto-build')
+}
+
+/** 保存自动构建配置（下一轮心跳即生效，无需重启） */
+export function saveEvalAutoBuild({ miningEnabled, kbGenEnabled, kbId, datasetId, count, intervalSeconds }) {
+  return api.post('/eval/auto-build', {
+    mining_enabled: !!miningEnabled,
+    kb_gen_enabled: !!kbGenEnabled,
+    kb_id: kbId || '',
+    dataset_id: datasetId || '',
+    count: count || 5,
+    interval_seconds: intervalSeconds || 3600,
+  })
+}
+
+/** 立即跑一轮自动构建（与周期任务同一入口，产出仍进待审池） */
+export function runEvalAutoBuild() {
+  return api.post('/eval/auto-build/run')
+}
+
 // ---- BadCase 分析框架（多源收集 / 归因 / 转用例闭环 / 标记）----
 
 /** BadCase 列表（status/category/source_type 过滤 + 分页 + 分类/状态计数；脱敏） */
@@ -1759,13 +1781,14 @@ export function analyzeEvalBadCase(badcaseId) {
   return api.post(`/eval/badcases/${badcaseId}/analyze`)
 }
 
-/** 转评测用例（origin=badcase，可编辑参考答案）→ 跑回归 → 自动复现判定 */
-export function evalBadCaseToCase(badcaseId, { datasetId, question, referenceAnswer, expectedKeywords, expectedSource }) {
+/** 转评测用例：RAG 源直入草稿用例；Agent 源转候选待审核（参考答案必须补标） */
+export function evalBadCaseToCase(badcaseId, { datasetId, question, referenceAnswer, expectedKeywords, expectedSource, agentSpec }) {
   const payload = { dataset_id: datasetId }
   if (question !== undefined) payload.question = question
   if (referenceAnswer !== undefined) payload.reference_answer = referenceAnswer
   if (expectedKeywords !== undefined) payload.expected_keywords = expectedKeywords
   if (expectedSource !== undefined) payload.expected_source = expectedSource
+  if (agentSpec !== undefined) payload.agent_spec = agentSpec
   return api.post(`/eval/badcases/${badcaseId}/to-case`, payload)
 }
 
@@ -1776,9 +1799,14 @@ export function markEvalBadCase(badcaseId, status, note = '') {
 
 // ---- Agent 轨迹评测（离线真实运行 + 在线 trace 采样 + 手动单 trace）----
 
-/** 发起 Agent 离线评测（kind=agent 评测集逐用例真实运行，立即返回 run_id） */
-export function startAgentEvalRun({ datasetId, matchMode = 'superset', argsMatch = false }) {
-  return api.post('/eval/agent/runs', { dataset_id: datasetId, match_mode: matchMode, args_match: argsMatch })
+/** 发起 Agent 离线评测（v2：版本快照/组合/预算冻结，立即返回 run_id） */
+export function startAgentEvalRun({ datasetId, matchMode = 'superset', argsMatch = false,
+  datasetVersionId = '', profileVersionId = '', budget = null, mode = 'react' }) {
+  const payload = { dataset_id: datasetId, match_mode: matchMode, args_match: argsMatch, mode }
+  if (datasetVersionId) payload.dataset_version_id = datasetVersionId
+  if (profileVersionId) payload.profile_version_id = profileVersionId
+  if (budget) payload.budget = budget
+  return api.post('/eval/agent/runs', payload)
 }
 
 /** Agent 评测运行历史（含 summary 与进度计数） */
@@ -1786,9 +1814,89 @@ export function listAgentEvalRuns(datasetId = '') {
   return api.get('/eval/agent/runs', { params: { dataset_id: datasetId } })
 }
 
-/** Agent 评测详情（run + summary + 逐用例轨迹与六指标） */
+/** Agent 评测详情（run + summary + 逐用例动态指标/证据/复核/门禁） */
 export function getAgentEvalRun(runId) {
   return api.get(`/eval/agent/runs/${runId}`)
+}
+
+/** 请求取消运行（停止派发；已发出供应商调用不可撤销） */
+export function cancelAgentEvalRun(runId) {
+  return api.post(`/eval/agent/runs/${runId}/cancel`)
+}
+
+/** 显式重试未完成用例（新运行关联基线，不覆盖原结果） */
+export function retryAgentEvalRun(runId) {
+  return api.post(`/eval/agent/runs/${runId}/retry`)
+}
+
+/** 同集基线对比（逐例差异 + 版本漂移检测） */
+export function compareAgentEvalRuns(baseId, targetId) {
+  return api.get('/eval/agent/runs/compare', { params: { base_id: baseId, target_id: targetId } })
+}
+
+/** 任务发起前预检查（字段/证据就绪 + 预计调用数） */
+export function getAgentPreflight(datasetId, { versionId = '', profileVersionId = '' } = {}) {
+  return api.get(`/eval/agent/datasets/${datasetId}/preflight`,
+    { params: { version_id: versionId, profile_version_id: profileVersionId } })
+}
+
+/** 评估器注册表 + 三套组合模板 */
+export function getAgentMetricRegistry() {
+  return api.get('/eval/agent/metrics')
+}
+
+// ---- Agent 评估器组合（草稿 CRUD + 发布不可变版本）----
+export function listAgentProfiles() {
+  return api.get('/eval/agent/profiles')
+}
+export function createAgentProfile({ name, description = '', config }) {
+  return api.post('/eval/agent/profiles', { name, description, config })
+}
+export function updateAgentProfile(profileId, { name, description, config }) {
+  const payload = {}
+  if (name !== undefined) payload.name = name
+  if (description !== undefined) payload.description = description
+  if (config !== undefined) payload.config = config
+  return api.put(`/eval/agent/profiles/${profileId}`, payload)
+}
+export function deleteAgentProfile(profileId) {
+  return api.delete(`/eval/agent/profiles/${profileId}`)
+}
+export function publishAgentProfile(profileId) {
+  return api.post(`/eval/agent/profiles/${profileId}/publish`)
+}
+export function getAgentProfileVersion(versionId) {
+  return api.get(`/eval/agent/profile-versions/${versionId}`)
+}
+
+/** 追加式人工复核（记录原分/新分/理由，不覆盖自动结果） */
+export function addAgentReview({ ownerKind = 'agent_result', ownerId, metric, newScore, reason }) {
+  return api.post('/eval/agent/reviews',
+    { owner_kind: ownerKind, owner_id: ownerId, metric, new_score: newScore, reason })
+}
+
+// ---- Agent 评测集版本化（发布不可变快照 + 用例编辑/导出）----
+export function updateEvalDataset(datasetId, { name, description, lifecycle }) {
+  const payload = {}
+  if (name !== undefined) payload.name = name
+  if (description !== undefined) payload.description = description
+  if (lifecycle !== undefined) payload.lifecycle = lifecycle
+  return api.put(`/eval/datasets/${datasetId}`, payload)
+}
+export function publishEvalDataset(datasetId, note = '') {
+  return api.post(`/eval/datasets/${datasetId}/publish`, { note })
+}
+export function listEvalDatasetVersions(datasetId) {
+  return api.get(`/eval/datasets/${datasetId}/versions`)
+}
+export function getEvalDatasetVersion(versionId) {
+  return api.get(`/eval/dataset-versions/${versionId}`)
+}
+export function updateEvalCase(caseId, payload) {
+  return api.put(`/eval/cases/${caseId}`, payload)
+}
+export function exportEvalCases(datasetId) {
+  return api.get(`/eval/datasets/${datasetId}/cases/export`)
 }
 
 /** 在线 Agent 评测：近窗口聚合 + 明细（返回前脱敏） */
@@ -1796,11 +1904,28 @@ export function getAgentOnlineEval(days = 7, limit = 50, offset = 0) {
   return api.get('/eval/agent/online', { params: { days, limit, offset } })
 }
 
+/** 在线采样配置（展示与执行同一口径） */
+export function getAgentOnlineConfig() {
+  return api.get('/eval/agent/online/config')
+}
+export function updateAgentOnlineConfig({ enabled, sampleRate, maxPerRound }) {
+  const payload = {}
+  if (enabled !== undefined) payload.enabled = enabled
+  if (sampleRate !== undefined) payload.sample_rate = sampleRate
+  if (maxPerRound !== undefined) payload.max_per_round = maxPerRound
+  return api.put('/eval/agent/online/config', payload)
+}
+
 /** 手动单 trace 评测（可附期望工具序列与匹配模式） */
 export function evaluateAgentTrace(traceId, { expectedTools, matchMode = 'superset', argsMatch = false } = {}) {
   const payload = { match_mode: matchMode, args_match: argsMatch }
   if (expectedTools !== undefined) payload.expected_tools = expectedTools
   return api.post(`/eval/agent/traces/${encodeURIComponent(traceId)}/evaluate`, payload)
+}
+
+/** BadCase 按标签专项复测（复制匹配用例快照到新草稿集并发起运行，不改原发布集） */
+export function retestBadCasesByTags(tags, datasetId = '') {
+  return api.post('/eval/badcases/retest-by-tags', { tags, dataset_id: datasetId })
 }
 
 // ---- Prompt / Skill 专项评测（静态断言 + Rubric 打分 + A/B + 优化上线）----
@@ -1815,9 +1940,12 @@ export function getPromptVersions() {
   return api.get('/eval/prompt-skill/prompt-versions')
 }
 
-/** 发起 Prompt/Skill 评测，返回 { eval_id, status } */
-export function startPromptSkillEval(targetType, targetId) {
-  return api.post('/eval/prompt-skill/evaluate', { target_type: targetType, target_id: targetId })
+/** 发起 Prompt/Skill 评测，返回 { eval_id, status }；可选关联完整 Agent 回归基线/候选运行 */
+export function startPromptSkillEval(targetType, targetId, baselineRunId = '', candidateRunId = '') {
+  return api.post('/eval/prompt-skill/evaluate', {
+    target_type: targetType, target_id: targetId,
+    baseline_run_id: baselineRunId, candidate_run_id: candidateRunId,
+  })
 }
 
 /** Prompt/Skill 评测历史（概要） */

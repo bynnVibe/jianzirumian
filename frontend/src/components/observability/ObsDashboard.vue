@@ -1,14 +1,15 @@
 <template>
   <div class="obs-dash">
-    <div class="dash-head">
-      <span class="dash-title">DashBoard · 整体观测指标（{{ rangeLabel }}）</span>
+    <div v-if="section === 'cards'" class="dash-head">
+      <span class="dash-title">已选指标卡（{{ rangeLabel }}）</span>
       <button class="btn btn-ghost sm" @click="openEdit">编辑指标</button>
     </div>
 
-    <p v-if="loading && !metrics" class="empty-hint" role="status">正在加载 DashBoard…</p>
+    <p v-if="pending" class="empty-hint" role="status">正在加载{{ sectionLabel }}…</p>
+    <p v-else-if="!dataReady" class="empty-hint">暂无{{ sectionLabel }}数据，点击顶部「刷新当前项」重试。</p>
     <template v-else>
       <!-- ============ 指标卡（可编辑呈现集合，图3 图标卡样式） ============ -->
-      <section class="stat-cards">
+      <section v-if="section === 'cards'" class="stat-cards">
         <div
           v-for="c in visibleCards"
           :key="c.id"
@@ -44,7 +45,7 @@
       </section>
 
       <!-- ============ 对话趋势（图3 柱状图 + 区间切换） ============ -->
-      <section class="panel trend-panel">
+      <section v-if="section === 'trend'" class="panel trend-panel">
         <div class="panel-head">
           <div class="panel-title-wrap">
             <span class="panel-title">对话趋势</span>
@@ -74,12 +75,12 @@
         </div>
       </section>
 
-      <!-- ============ 概况面板（图3 底部三栏） ============ -->
-      <section class="overview-grid">
-        <div class="panel">
+      <!-- ============ 概况面板（按子项单独呈现，不再三栏混排） ============ -->
+      <section v-if="overviewVisible" class="overview-grid">
+        <div v-if="section === 'business'" class="panel">
           <div class="panel-head">
             <span class="panel-title">业务概况</span>
-            <span class="panel-sub">{{ businessRows.length }} 项</span>
+            <span class="panel-sub">{{ businessRows.length }} 项 · 资产为当前存量，治理事件按区间</span>
           </div>
           <ul class="kv-list">
             <li
@@ -94,7 +95,7 @@
             </li>
           </ul>
         </div>
-        <div class="panel">
+        <div v-if="section === 'quality-security'" class="panel">
           <div class="panel-head">
             <span class="panel-title">质量与安全概况</span>
             <span class="panel-sub">{{ qualityRows.length }} 项</span>
@@ -112,7 +113,7 @@
             </li>
           </ul>
         </div>
-        <div class="panel">
+        <div v-if="section === 'resources'" class="panel">
           <div class="panel-head">
             <span class="panel-title">模型与调用资源</span>
             <span class="panel-sub">{{ rangeLabel }}</span>
@@ -158,15 +159,31 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onActivated } from 'vue'
 import { getObsDashboard, saveObsDashboard, getObsMonitor } from '@/api'
+import { useQueryCacheStore, TTL_MONITOR } from '@/stores/queryCache'
+import { sectionOf } from '@/utils/observabilityNavigation'
 
 const props = defineProps({
+  // 受控子项：cards / trend / business / quality-security / resources，一次只渲染对应区块
+  section: { type: String, default: 'cards' },
   metrics: { type: Object, default: null },
   monitor: { type: Object, default: null },
   loading: { type: Boolean, default: false },
   rangeLabel: { type: String, default: '近7天' },
 })
+
+const queryCache = useQueryCacheStore()
+const sectionLabel = computed(() => sectionOf('dashboard', props.section)?.label || 'DashBoard')
+const overviewVisible = computed(() => ['business', 'quality-security', 'resources'].includes(props.section))
+// 各子项只依赖自己真实需要的数据源，避免「另一块没数据」被误判为加载中
+const dataReady = computed(() => {
+  if (props.section === 'trend') return true
+  if (props.section === 'resources') return !!props.metrics
+  if (overviewVisible.value) return !!props.monitor
+  return !!(props.metrics || props.monitor)
+})
+const pending = computed(() => props.loading && !dataReady.value)
 
 // 指标数字钻取：父组件打开明细弹窗
 const emit = defineEmits(['drill'])
@@ -228,15 +245,31 @@ const editing = ref(false)
 const saving = ref(false)
 const draft = ref([])
 
-// ---- 对话趋势（独立按区间拉取） ----
+// ---- 对话趋势（独立按区间拉取；仅在趋势子项激活时加载） ----
 const trendDays = ref(7)
 const trend = ref([])
 const trendLoading = ref(false)
+let trendTs = 0
 
 onMounted(() => {
   loadPrefs()
-  loadTrend(trendDays.value)
+  ensureTrend()
 })
+// 子项切换/KeepAlive 回页：超过有效期才重验，隐藏时不请求
+watch(() => props.section, () => ensureTrend())
+onActivated(() => ensureTrend())
+
+function ensureTrend(force = false) {
+  if (props.section !== 'trend') return
+  if (!force && trendTs && Date.now() - trendTs < TTL_MONITOR) return
+  loadTrend(trendDays.value, force)
+}
+
+// 顶部「刷新当前项」在趋势子项的真实入口
+function refresh() {
+  ensureTrend(true)
+}
+defineExpose({ refresh })
 
 async function loadPrefs() {
   try {
@@ -247,18 +280,28 @@ async function loadPrefs() {
   }
 }
 
-async function loadTrend(d) {
+async function loadTrend(d, force = false) {
   trendDays.value = d
   trendLoading.value = true
   try {
-    const res = await getObsMonitor(d, 'days')
-    const rows = res.data?.business?.usage_daily || []
-    trend.value = [...rows].sort((a, b) => (a.day < b.day ? -1 : 1)).slice(-d)
+    // 与父视图 monitor 同资源同参数：区间一致时直接复用缓存，不重复出网
+    const data = await queryCache.cachedGet('usage', { kind: 'monitor', days: d, range: 'days' },
+      async () => (await getObsMonitor(d, 'days')).data,
+      { ttl: TTL_MONITOR, force, onRevalidate: (v) => applyTrend(v, d) })
+    applyTrend(data, d)
+    trendTs = Date.now()
   } catch {
-    trend.value = []
+    if (d === trendDays.value) trend.value = []
   } finally {
-    trendLoading.value = false
+    if (d === trendDays.value) trendLoading.value = false
   }
+}
+
+// 区间快照守卫：快速切 7/14/30 天时旧响应不覆盖新区间
+function applyTrend(data, d) {
+  if (d !== trendDays.value) return
+  const rows = data?.business?.usage_daily || []
+  trend.value = [...rows].sort((a, b) => (a.day < b.day ? -1 : 1)).slice(-d)
 }
 
 const trendMax = computed(() => Math.max(1, ...trend.value.map((p) => p.queries || 0)))
@@ -431,8 +474,9 @@ async function save() {
 .trend-foot b { color: var(--color-text); }
 .trend-range-label { margin-left: auto; }
 
-/* ---- 概况三栏 ---- */
-.overview-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 16px; }
+/* ---- 概况面板（按子项单列呈现） ---- */
+/* 概况面板已按子项单独呈现（单列），不再需要与相邻栏对齐的上边距 */
+.overview-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .kv-list { list-style: none; display: flex; flex-direction: column; }
 .kv-list li {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;

@@ -455,8 +455,12 @@ async def _run_eval(eval_id: str, target: dict):
                    " WHERE id = ?", (str(e)[:500], _now(), eval_id))
 
 
-def start_evaluation(target_type: str, target_id: str, owner_id: str, user: dict) -> str:
-    """创建评测并后台执行（断言 + Rubric + 优化建议），立即返回 eval_id。"""
+def start_evaluation(target_type: str, target_id: str, owner_id: str, user: dict,
+                     baseline_run_id: str = "", candidate_run_id: str = "") -> str:
+    """创建评测并后台执行（断言 + Rubric + 优化建议），立即返回 eval_id。
+
+    baseline_run_id/candidate_run_id 关联完整 Agent 回归运行（快速 A/B 不代替回归结论）。
+    """
     if target_type not in ("prompt", "skill"):
         raise ValueError("评测目标类型仅支持 prompt 或 skill")
     target = _resolve_target(target_type, target_id, owner_id)
@@ -472,10 +476,10 @@ def start_evaluation(target_type: str, target_id: str, owner_id: str, user: dict
     created_by = user.get("id") or user.get("username") or ""
     db.execute(
         "INSERT INTO prompt_skill_evals (id, target_type, target_id, target_name, owner_id,"
-        " status, baseline_text, created_by, created_at)"
-        " VALUES (?,?,?,?,?,'running',?,?,?)",
+        " status, baseline_text, created_by, created_at, baseline_run_id, candidate_run_id)"
+        " VALUES (?,?,?,?,?,'running',?,?,?,?)",
         (eval_id, target_type, target["target_id"], target["name"], target.get("owner_id", ""),
-         target["text"], created_by, _now()),
+         target["text"], created_by, _now(), baseline_run_id or "", candidate_run_id or ""),
     )
     asyncio.create_task(_run_eval(eval_id, target))
     logger.info("发起 Prompt/Skill 评测 eval=%s target=%s(%s) by=%s",

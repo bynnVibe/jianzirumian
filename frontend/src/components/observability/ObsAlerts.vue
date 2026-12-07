@@ -76,8 +76,9 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onActivated } from 'vue'
 import { getObsAlerts, ackObsAlert, resolveObsAlert, reanalyzeObsAlert, scanObsAlerts } from '@/api'
+import { TTL_MONITOR } from '@/stores/queryCache'
 
 const METRIC_LABELS = {
   error_rate: '请求错误率',
@@ -100,6 +101,8 @@ const errorMsg = ref('')
 const statusFilter = ref('')
 const expanded = ref(new Set())
 const reanalyzingId = ref('')
+let loadedAt = 0
+let requestId = 0
 
 function metricLabel(m) { return METRIC_LABELS[m] || m }
 function statusLabel(s) { return { open: '待确认', acked: '已确认', resolved: '已恢复' }[s] || s }
@@ -134,16 +137,19 @@ function toggle(id) {
 }
 
 async function load() {
+  const id = ++requestId
   loading.value = true
   errorMsg.value = ''
   try {
     const res = await getObsAlerts({ status: statusFilter.value, limit: 50 })
+    if (id !== requestId) return
     alerts.value = res.data.alerts || []
     unacked.value = res.data.unacked || 0
+    loadedAt = Date.now()
   } catch (e) {
-    errorMsg.value = e.response?.data?.detail || '加载告警失败'
+    if (id === requestId) errorMsg.value = e.response?.data?.detail || '加载告警失败'
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
@@ -186,6 +192,10 @@ async function onReanalyze(a) {
 }
 
 onMounted(load)
+// KeepAlive 回页：超过有效期才重验，保留状态筛选与展开项
+onActivated(() => {
+  if (loadedAt && Date.now() - loadedAt > TTL_MONITOR) load()
+})
 defineExpose({ load })
 </script>
 

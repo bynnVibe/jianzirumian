@@ -15,10 +15,11 @@
       </select>
       <select class="input bc-select" v-model="filters.source_type" @change="reload(true)">
         <option value="">全部来源</option>
-        <option v-for="(label, key) in SOURCE_LABELS" :key="key" :value="key">{{ label }}</option>
+        <option v-for="(label, key) in sourceOptions" :key="key" :value="key">{{ label }}</option>
       </select>
       <button class="btn btn-outline sm" :disabled="loading" @click="reload(true)">刷新</button>
-      <span class="bc-note">多源自动收集低分/失败用例，归因后可转评测用例跑回归闭环。文本已脱敏。</span>
+      <button v-if="domain === 'agent'" class="btn btn-outline sm" @click="openRetest">按标签专项复测</button>
+      <span class="bc-note">{{ domain === 'agent' ? 'Agent BadCase：转候选须人工补标参考答案；修复验证以同用例回归门禁为准。文本已脱敏。' : '多源自动收集低分/失败用例，归因后可转评测用例跑回归闭环。文本已脱敏。' }}</span>
     </div>
 
     <div v-if="hasCounts" class="bc-stats">
@@ -41,8 +42,8 @@
     <table v-else class="data-table bc-table">
       <thead>
         <tr>
-          <th>时间</th><th>来源</th><th>分类</th><th style="width:34%">问题（脱敏）</th>
-          <th>状态</th><th>关联用例</th><th style="width:120px">操作</th>
+          <th>时间</th><th>来源</th><th>分类</th><th style="width:30%">问题（脱敏）</th>
+          <th>状态</th><th>修复验证</th><th>关联用例</th><th style="width:120px">操作</th>
         </tr>
       </thead>
       <tbody>
@@ -53,12 +54,18 @@
           <td class="q-cell">{{ row.question || '(空)' }}</td>
           <td><span class="status-pill sm" :class="'st-' + row.status">{{ STATUS_LABELS[row.status] || row.status }}</span></td>
           <td>
+            <span v-if="row.verification" class="chip ver" :class="'ver-' + row.verification.state" :title="row.verification.legacy ? '历史标记，证据不足' : ''">
+              {{ VERIFICATION_LABELS[row.verification.state] || row.verification.state }}<template v-if="row.verification.legacy"> · legacy</template>
+            </span>
+            <span v-else class="muted">—</span>
+          </td>
+          <td>
             <span v-if="row.case_id" class="chip case" title="已转评测用例">已转用例</span>
             <span v-else class="muted">—</span>
           </td>
           <td @click.stop>
             <button class="btn btn-ghost xs" @click="openDetail(row)">详情</button>
-            <button v-if="row.status === 'open' || row.status === 'reproduced'" class="btn btn-ghost xs" @click="openToCase(row)">转用例</button>
+            <button v-if="(row.status === 'open' || row.status === 'reproduced') && !row.case_id && !(row.analysis && row.analysis.candidate_id)" class="btn btn-ghost xs" @click="openToCase(row)">{{ isAgentSource(row) ? '转候选' : '转用例' }}</button>
           </td>
         </tr>
       </tbody>
@@ -112,6 +119,21 @@
             <ul v-if="detail.analysis && detail.analysis.suggestions && detail.analysis.suggestions.length" class="sugg-list">
               <li v-for="(s, i) in detail.analysis.suggestions" :key="i">{{ s }}</li>
             </ul>
+            <div v-if="detail.analysis && detail.analysis.root_cause_suggestions && detail.analysis.root_cause_suggestions.length" class="root-tags">
+              <span class="d-title-sm">根因标签（自动建议，须人工确认）</span>
+              <span v-for="(t, i) in detail.analysis.root_cause_suggestions" :key="i" class="root-tag">{{ t }}</span>
+            </div>
+          </div>
+
+          <div v-if="detail.verification" class="d-block">
+            <span class="d-title">修复验证（独立于人工状态标记）</span>
+            <div class="ver-box" :class="'ver-' + detail.verification.state">
+              <b>{{ VERIFICATION_LABELS[detail.verification.state] || detail.verification.state }}</b>
+              <span v-if="detail.verification.legacy" class="legacy-tag">legacy 历史标记</span>
+              <span v-if="detail.verification.gate" class="muted">· 门禁 {{ detail.verification.gate }}</span>
+              <span v-if="detail.verification.at" class="muted">· {{ String(detail.verification.at).slice(0, 16) }}</span>
+              <p class="ver-desc">{{ VERIFICATION_DESC[detail.verification.state] || '' }}</p>
+            </div>
           </div>
 
           <div class="d-block">
@@ -126,10 +148,13 @@
               <span v-else class="mono-id">{{ shortId(detail.run_id) }}</span>
             </div>
             <div v-if="detail.repro_run_id" class="rel-line">
-              <span class="muted">复现运行：</span>
+              <span class="muted">验证运行：</span>
               <button v-if="canLinkRun" class="link-btn" @click="goRun(detail.repro_run_id)">{{ shortId(detail.repro_run_id) }}</button>
               <span v-else class="mono-id">{{ shortId(detail.repro_run_id) }}</span>
-              <span class="chip case">回归通过</span>
+            </div>
+            <div v-if="detail.analysis && detail.analysis.candidate_id" class="rel-line">
+              <span class="muted">已转候选：</span><span class="mono-id">{{ shortId(detail.analysis.candidate_id) }}</span>
+              <span class="chip pending-review">待审核补标</span>
             </div>
             <div v-if="detail.case_id" class="rel-line">
               <span class="muted">已转用例：</span><span class="mono-id">{{ shortId(detail.case_id) }}</span>
@@ -138,7 +163,9 @@
           </div>
         </div>
         <div class="drawer-foot">
-          <button v-if="!detail.case_id" class="btn btn-primary sm" @click="openToCase(detail)">转评测用例</button>
+          <button v-if="!detail.case_id && !(detail.analysis && detail.analysis.candidate_id)" class="btn btn-primary sm" @click="openToCase(detail)">
+            {{ isAgentSource(detail) ? '转候选（待审核）' : '转评测用例' }}
+          </button>
           <button v-if="detail.status !== 'fixed'" class="btn btn-outline sm" @click="doMark('fixed')">标记已修复</button>
           <button v-if="detail.status !== 'ignored'" class="btn btn-outline sm" @click="doMark('ignored')">忽略</button>
           <button v-if="detail.status !== 'open'" class="btn btn-ghost sm" @click="doMark('open')">重新打开</button>
@@ -146,16 +173,18 @@
       </aside>
     </div>
 
-    <!-- ============ 转用例弹窗 ============ -->
+    <!-- ============ 转用例 / 转候选弹窗 ============ -->
     <div v-if="toCaseTarget" class="modal-overlay" @click.self="toCaseTarget = null">
       <div class="modal-box">
-        <h3 class="modal-title">转评测用例</h3>
-        <p class="modal-sub">将该 BadCase 沉淀为回归用例（origin=badcase）。跑回归通过后自动标记「已复现/修复」。</p>
+        <h3 class="modal-title">{{ isAgentTarget ? '转 Agent 候选（待审核）' : '转评测用例' }}</h3>
+        <p class="modal-sub">{{ isAgentTarget
+          ? '错误回答只作观察记录，不预填为参考答案。候选进入待审池，须在评测集「候选审核」中补标参考答案 / 黄金证据 / 预期行为后入集。'
+          : '将该 BadCase 沉淀为回归用例（origin=badcase）。跑回归通过后自动标记「已复现/修复」。' }}</p>
         <label class="field">
           <span class="field-label">目标评测集 <em>*</em></span>
           <select class="input" v-model="toCaseForm.datasetId">
             <option value="" disabled>选择评测集</option>
-            <option v-for="d in ragDatasets" :key="d.id" :value="d.id">{{ d.name }}（{{ d.case_count }} 用例）</option>
+            <option v-for="d in targetDatasets" :key="d.id" :value="d.id">{{ d.name }}（{{ d.case_count }} 用例）</option>
           </select>
         </label>
         <label class="field">
@@ -163,17 +192,73 @@
           <textarea class="input textarea" v-model="toCaseForm.question" rows="2"></textarea>
         </label>
         <label class="field">
-          <span class="field-label">参考答案（编辑后用于忠实度/召回评判）</span>
+          <span class="field-label">{{ isAgentTarget ? '参考答案（选填；留空则审核时补标，勿填错误回答）' : '参考答案（编辑后用于忠实度/召回评判）' }}</span>
           <textarea class="input textarea" v-model="toCaseForm.referenceAnswer" rows="3" placeholder="填写期望的正确回答"></textarea>
         </label>
-        <label class="field">
+        <template v-if="isAgentTarget">
+          <div class="agent-spec-row">
+            <label class="field">
+              <span class="field-label">预期行为</span>
+              <select class="input" v-model="toCaseForm.expectedBehavior">
+                <option value="answer">answer 应答</option>
+                <option value="partial">partial 部分</option>
+                <option value="clarify">clarify 澄清</option>
+                <option value="refuse">refuse 拒答</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">主分类</span>
+              <select class="input" v-model="toCaseForm.category">
+                <option value="positive">正向</option>
+                <option value="boundary">边界</option>
+                <option value="adversarial">对抗</option>
+                <option value="safety">安全</option>
+              </select>
+            </label>
+          </div>
+          <label class="field">
+            <span class="field-label">交叉标签（逗号分隔，默认含 BadCase 分类，供专项复测）</span>
+            <input class="input" v-model="toCaseForm.tags" />
+          </label>
+        </template>
+        <label v-else class="field">
           <span class="field-label">期望关键词（逗号分隔，命中检索片段即算召回）</span>
           <input class="input" v-model="toCaseForm.keywords" placeholder="如：黄芪, 补气" />
         </label>
         <div class="modal-actions">
           <button class="btn btn-outline" @click="toCaseTarget = null">取消</button>
           <button class="btn btn-primary" :disabled="converting || !toCaseForm.datasetId" @click="doToCase">
-            {{ converting ? '转换中…' : '确认转换' }}
+            {{ converting ? '转换中…' : (isAgentTarget ? '转入候选池' : '确认转换') }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============ 按标签专项复测弹窗 ============ -->
+    <div v-if="retestModal.open" class="modal-overlay" @click.self="retestModal.open = false">
+      <div class="modal-box">
+        <h3 class="modal-title">按标签专项复测</h3>
+        <p class="modal-sub">匹配用例标签（agent_spec.tags）复制快照到新草稿集并发起运行，不改原发布集；完整同集回归仍是发布建议的最终依据。</p>
+        <label class="field">
+          <span class="field-label">标签（逗号分隔）<em>*</em></span>
+          <input class="input" v-model="retestModal.tags" placeholder="如：safety_fail, 引用错配" />
+        </label>
+        <label class="field">
+          <span class="field-label">限定评测集（选填，缺省跨全部 Agent 集匹配）</span>
+          <select class="input" v-model="retestModal.datasetId">
+            <option value="">全部 Agent 评测集</option>
+            <option v-for="d in agentDatasets" :key="d.id" :value="d.id">{{ d.name }}</option>
+          </select>
+        </label>
+        <p v-if="retestModal.error" class="inline-error">{{ retestModal.error }}</p>
+        <div v-if="retestModal.result" class="retest-result">
+          已创建草稿集并发起运行：{{ retestModal.result.case_count }} 用例 · 运行 {{ shortId(retestModal.result.run_id) }}
+          <button class="link-btn" @click="goTasks">前往评估任务查看 →</button>
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-outline" @click="retestModal.open = false">关闭</button>
+          <button class="btn btn-primary" :disabled="retesting || !retestModal.tags.trim()" @click="doRetest">
+            {{ retesting ? '发起中…' : '发起专项复测' }}
           </button>
         </div>
       </div>
@@ -186,20 +271,33 @@ import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   listEvalBadCases, analyzeEvalBadCase, evalBadCaseToCase, markEvalBadCase,
-  listEvalDatasets, getEvalRun,
+  listEvalDatasets, getEvalRun, retestBadCasesByTags,
 } from '@/api'
 
+const props = defineProps({
+  domain: { type: String, default: 'rag' },
+})
 const router = useRouter()
 
 const CATEGORY_LABELS = {
   retrieval_miss: '检索未命中', empty_context: '上下文为空', hallucination: '幻觉',
   irrelevant: '答非所问', empty_answer: '空回答', tool_failure: '工具失败', low_quality: '质量低分',
+  correctness_fail: '正确性不足', evidence_fail: '证据忠实度问题', citation_fail: '引用错配',
+  behavior_fail: '答复边界违规', safety_fail: '安全合规违规',
+  judge_unavailable: '裁判不可用', infra_error: '评测执行错误',
 }
 const SOURCE_LABELS = {
   offline_eval: '离线评测', online_eval: '在线评测', feedback: '点踩反馈',
   empty_answer: '空回答', agent_eval: 'Agent 离线', agent_online: 'Agent 在线',
 }
+const AGENT_SOURCES = ['agent_eval', 'agent_online']
 const STATUS_LABELS = { open: '待处理', reproduced: '已复现', fixed: '已修复', ignored: '已忽略' }
+const VERIFICATION_LABELS = { resolved: '修复验证通过', reproduced: '问题仍可复现', inconclusive: '证据不足' }
+const VERIFICATION_DESC = {
+  resolved: '同用例回归门禁 PASS 且执行成功，问题确认修复。',
+  reproduced: '同用例回归门禁 FAIL，问题仍可复现，须继续修复。',
+  inconclusive: '缺测 / 执行异常 / 历史 legacy 标记，不能据此声称修复或复现。',
+}
 const METRIC_LABELS = {
   faithfulness: '忠实度', answer_relevance: '回答相关', context_precision: '上下文精确',
   context_recall: '上下文召回', hallucination: '幻觉率↓', geval_score: 'GEval',
@@ -222,9 +320,18 @@ const analyzing = ref(false)
 const datasets = ref([])
 
 const ragDatasets = computed(() => datasets.value.filter((d) => (d.kind || 'rag') === 'rag'))
+const agentDatasets = computed(() => datasets.value.filter((d) => (d.kind || 'rag') === 'agent'))
+const sourceOptions = computed(() => {
+  const entries = Object.entries(SOURCE_LABELS)
+  if (props.domain === 'agent') return Object.fromEntries(entries.filter(([k]) => AGENT_SOURCES.includes(k)))
+  return Object.fromEntries(entries.filter(([k]) => !AGENT_SOURCES.includes(k)))
+})
 const hasCounts = computed(() => Object.values(categoryCounts.value).some((n) => n > 0))
 const canLinkRun = computed(() =>
-  detail.value && ['offline_eval', 'online_eval'].includes(detail.value.source_type))
+  detail.value && ['offline_eval', 'online_eval', ...AGENT_SOURCES].includes(detail.value.source_type))
+function isAgentSource(row) { return AGENT_SOURCES.includes(row?.source_type) }
+const isAgentTarget = computed(() => isAgentSource(toCaseTarget.value))
+const targetDatasets = computed(() => (isAgentTarget.value ? agentDatasets.value : ragDatasets.value))
 
 const metricEntries = computed(() => {
   const m = detail.value?.metrics || {}
@@ -263,7 +370,7 @@ async function reload(reset = false) {
   try {
     const res = await listEvalBadCases({
       status: filters.status, category: filters.category, source_type: filters.source_type,
-      limit: PAGE_SIZE, offset: offset.value,
+      domain: props.domain, limit: PAGE_SIZE, offset: offset.value,
     })
     items.value = res.data.items || []
     total.value = res.data.total || 0
@@ -296,6 +403,10 @@ function shortId(id) {
 }
 
 async function goRun(runId) {
+  if (detail.value && isAgentSource(detail.value)) {
+    router.push({ name: 'EvalOverview', query: { domain: 'agent', tab: 'tasks' } })
+    return
+  }
   try {
     const res = await getEvalRun(runId)
     const dsId = res.data?.run?.dataset_id
@@ -332,17 +443,23 @@ async function doMark(status) {
   }
 }
 
-// ---- 转用例 ----
+// ---- 转用例 / 转候选 ----
 const toCaseTarget = ref(null)
 const converting = ref(false)
-const toCaseForm = reactive({ datasetId: '', question: '', referenceAnswer: '', keywords: '' })
+const toCaseForm = reactive({ datasetId: '', question: '', referenceAnswer: '', keywords: '',
+  expectedBehavior: 'answer', category: 'positive', tags: '' })
 
 function openToCase(row) {
   toCaseTarget.value = row
-  toCaseForm.datasetId = ragDatasets.value[0]?.id || ''
+  const agent = isAgentSource(row)
+  toCaseForm.datasetId = (agent ? agentDatasets.value : ragDatasets.value)[0]?.id || ''
   toCaseForm.question = row.question || ''
-  toCaseForm.referenceAnswer = row.answer || ''
+  // Agent：错误回答不预填为参考答案，仅观察记录随候选保存
+  toCaseForm.referenceAnswer = agent ? '' : (row.answer || '')
   toCaseForm.keywords = ''
+  toCaseForm.expectedBehavior = 'answer'
+  toCaseForm.category = 'positive'
+  toCaseForm.tags = row.category || ''
 }
 
 async function doToCase() {
@@ -351,22 +468,67 @@ async function doToCase() {
   errorMsg.value = ''
   try {
     const keywords = toCaseForm.keywords.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
-    const res = await evalBadCaseToCase(toCaseTarget.value.id, {
+    const payload = {
       datasetId: toCaseForm.datasetId,
       question: toCaseForm.question,
       referenceAnswer: toCaseForm.referenceAnswer,
       expectedKeywords: keywords,
-    })
-    const caseId = res.data.case_id
+    }
+    if (isAgentTarget.value) {
+      payload.agentSpec = {
+        expected_behavior: toCaseForm.expectedBehavior,
+        category: toCaseForm.category,
+        tags: toCaseForm.tags.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
+      }
+    }
+    const res = await evalBadCaseToCase(toCaseTarget.value.id, payload)
     const row = items.value.find((x) => x.id === toCaseTarget.value.id)
-    if (row) row.case_id = caseId
-    if (detail.value && detail.value.id === toCaseTarget.value.id) detail.value.case_id = caseId
+    if (isAgentTarget.value) {
+      // Agent 转候选：case_id 审核入集后才回填，此处记录 candidate_id
+      const cid = res.data.candidate_id
+      if (row) row.analysis = { ...(row.analysis || {}), candidate_id: cid, needs_review: true }
+      if (detail.value && detail.value.id === toCaseTarget.value.id) {
+        detail.value.analysis = { ...(detail.value.analysis || {}), candidate_id: cid, needs_review: true }
+      }
+      window.alert('已转入候选池（待审核）。请到目标评测集「候选审核」补标参考答案 / 黄金证据后通过入集。')
+    } else {
+      const caseId = res.data.case_id
+      if (row) row.case_id = caseId
+      if (detail.value && detail.value.id === toCaseTarget.value.id) detail.value.case_id = caseId
+    }
     toCaseTarget.value = null
   } catch (e) {
-    errorMsg.value = errMsg(e, '转用例失败')
+    errorMsg.value = errMsg(e, '转换失败')
   } finally {
     converting.value = false
   }
+}
+
+// ---- 按标签专项复测 ----
+const retestModal = reactive({ open: false, tags: '', datasetId: '', error: '', result: null })
+const retesting = ref(false)
+
+function openRetest() {
+  Object.assign(retestModal, { open: true, tags: filters.category || '', datasetId: '', error: '', result: null })
+}
+async function doRetest() {
+  retesting.value = true
+  retestModal.error = ''
+  retestModal.result = null
+  try {
+    const tags = retestModal.tags.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
+    if (!tags.length) throw new Error('请至少填写一个标签')
+    const res = await retestBadCasesByTags(tags, retestModal.datasetId)
+    retestModal.result = res.data
+  } catch (e) {
+    retestModal.error = errMsg(e, '专项复测发起失败')
+  } finally {
+    retesting.value = false
+  }
+}
+function goTasks() {
+  retestModal.open = false
+  router.push({ name: 'EvalOverview', query: { domain: 'agent', tab: 'tasks' } })
 }
 </script>
 
@@ -411,6 +573,26 @@ async function doToCase() {
 .chip.cat-empty_answer { background: #f0ece6; color: #8a7e72; }
 .chip.cat-tool_failure { background: #fdecea; color: #c0392b; }
 .chip.cat-low_quality { background: #f3e8fa; color: #8a4bb8; }
+.chip.cat-correctness_fail, .chip.cat-evidence_fail, .chip.cat-citation_fail { background: #fdf0d8; color: #b5822a; }
+.chip.cat-behavior_fail, .chip.cat-safety_fail { background: #fdecea; color: #c0392b; }
+.chip.cat-judge_unavailable, .chip.cat-infra_error { background: #f0ece6; color: #8a7e72; }
+.chip.ver { background: #ede6dc; color: var(--color-text-secondary); }
+.chip.ver-resolved { background: #e6f4ea; color: #2e7d46; }
+.chip.ver-reproduced { background: #fdecea; color: #c0392b; }
+.chip.ver-inconclusive { background: #fdf0d8; color: #b5822a; }
+.chip.pending-review { background: #fdf0d8; color: #b5822a; }
+
+.root-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+.d-title-sm { font-size: 11px; font-weight: 700; color: var(--color-text-secondary); }
+.root-tag { font-size: 11px; background: #f3ece2; color: var(--color-text); padding: 2px 9px; border-radius: 6px; }
+.ver-box { border-radius: 9px; padding: 9px 12px; font-size: 12.5px; background: #faf7f2; border: 1px solid var(--color-border); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ver-box.ver-resolved { background: #f4faf5; border-color: #cfe3d4; }
+.ver-box.ver-reproduced { background: #fdf5f4; border-color: #f5c6c0; }
+.ver-box.ver-inconclusive { background: #fdf8ef; border-color: #f0d9b8; }
+.ver-desc { flex-basis: 100%; margin: 2px 0 0; font-size: 11.5px; color: var(--color-text-secondary); line-height: 1.5; }
+.legacy-tag { font-size: 10px; background: #f0ece6; color: #8a7e72; padding: 1px 7px; border-radius: 5px; }
+.agent-spec-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.retest-result { font-size: 12.5px; background: #f4faf5; border: 1px solid #cfe3d4; border-radius: 9px; padding: 9px 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .status-pill { font-size: 11px; font-weight: 700; padding: 3px 10px; border-radius: 20px; white-space: nowrap; background: #ede6dc; color: var(--color-text-secondary); }
 .status-pill.sm { padding: 2px 8px; }

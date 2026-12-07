@@ -30,7 +30,8 @@
       还没有路由规则。添加一条规则、填写模型模式并勾选上游后，网关即可对外选路。
     </div>
 
-    <table v-else class="rule-table">
+    <div v-else class="table-scroll">
+    <table class="rule-table">
       <thead>
         <tr><th>模型</th><th>上游列表</th><th class="act">操作</th></tr>
       </thead>
@@ -65,13 +66,14 @@
         </tr>
       </tbody>
     </table>
+    </div>
 
     <!-- 规则表单弹窗 -->
     <div v-if="showModal" class="modal-mask">
       <div class="modal">
         <div class="modal-head">
           <h3 class="modal-title">{{ editing ? '编辑规则' : '添加规则' }}</h3>
-          <button class="modal-close" title="关闭" @click="showModal = false">×</button>
+          <button class="modal-close" title="关闭" @click="closeModal">×</button>
         </div>
         <div class="form-grid">
           <label class="field span-2">
@@ -136,7 +138,8 @@
           </label>
           <div class="field span-2">
             <span class="field-label">授权用户（不选=全员可用）</span>
-            <div v-if="!users.length" class="reg-hint">暂无可选用户</div>
+            <div v-if="usersError" class="reg-hint err">{{ usersError }}</div>
+            <div v-else-if="!users.length" class="reg-hint">暂无可选用户</div>
             <div v-else class="check-list">
               <label v-for="u in users" :key="u.id" class="check-item">
                 <input type="checkbox" :value="String(u.id)" v-model="form.allowed_users" />
@@ -148,7 +151,7 @@
         </div>
         <p v-if="formError" class="err-tip">{{ formError }}</p>
         <div class="modal-actions">
-          <button class="btn btn-ghost" @click="showModal = false">取消</button>
+          <button class="btn btn-ghost" @click="closeModal">取消</button>
           <button class="btn btn-primary" :disabled="saving" @click="onSave">{{ saving ? '保存中…' : '保存' }}</button>
         </div>
       </div>
@@ -157,19 +160,23 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, onActivated, onDeactivated, onUnmounted, inject } from 'vue'
 import { useQueryCacheStore } from '@/stores/queryCache'
 import {
   listGatewayRoutingRules, createGatewayRoutingRule, updateGatewayRoutingRule,
   deleteGatewayRoutingRule, listUsers,
 } from '@/api'
 
+const props = defineProps({ section: { type: String, default: 'list' } })
 const rules = ref([])
 const upstreams = ref([])
 const allModels = ref([])
 const users = ref([])
+const usersError = ref('')
 const loading = ref(true)
 const errorMsg = ref('')
+let active = true
+let loadSeq = 0
 
 const showModal = ref(false)
 const editing = ref(null)
@@ -205,28 +212,31 @@ function applyRules(data) {
 
 // 列表经统一查询缓存：热切换先展示缓存，写操作后 force 重拉
 async function load(force = 0) {
+  const seq = ++loadSeq
   loading.value = true
   errorMsg.value = ''
   try {
     const data = await queryCache.cachedGet('gateway', { kind: 'rules' },
       async () => (await listGatewayRoutingRules()).data,
-      { force: !!force, onRevalidate: applyRules })
-    applyRules(data)
+      { force: !!force, onRevalidate: (d) => { if (seq === loadSeq && active) applyRules(d) } })
+    if (seq === loadSeq && active) applyRules(data)
   } catch (e) {
-    errorMsg.value = e.response?.data?.detail || '加载规则失败'
+    if (seq === loadSeq && active) errorMsg.value = e.response?.data?.detail || '加载规则失败'
   } finally {
-    loading.value = false
+    if (seq === loadSeq && active) loading.value = false
   }
 }
 
+// 用户授权选项仅在打开表单时加载；失败明确提示，不伪装为没有用户，也不清空已有授权
 async function loadUsers() {
+  usersError.value = ''
   try {
     const data = await queryCache.cachedGet('users', { kind: 'list' },
       async () => (await listUsers()).data,
       { onRevalidate: (d) => { users.value = d.users || d || [] } })
     users.value = data.users || data || []
   } catch (e) {
-    // 辅助数据加载失败不阻断规则管理
+    usersError.value = e.response?.data?.detail || '用户列表加载失败，授权选项暂不可用（已有授权不受影响）'
   }
 }
 
@@ -237,9 +247,14 @@ function resetForm() {
     is_default: false, allowed_users: [], enabled: true,
   })
 }
+// 弹窗草稿基线：打开时快照，用于判脏与「丢弃」还原
+const formBaseline = ref('')
+function formDirty() { return showModal.value && JSON.stringify(form) !== formBaseline.value }
 function openCreate() {
   editing.value = null; resetForm(); formError.value = ''
+  formBaseline.value = JSON.stringify(form)
   showModal.value = true
+  loadUsers()
 }
 function openEdit(r) {
   editing.value = r.id
@@ -251,7 +266,15 @@ function openEdit(r) {
     enabled: !!r.enabled,
   })
   formError.value = ''
+  formBaseline.value = JSON.stringify(form)
   showModal.value = true
+  loadUsers()
+}
+// 取消/关闭：有改动时先「丢弃 / 留下」确认，不静默丢草稿
+function closeModal() {
+  if (formDirty() && !confirm('编辑内容未保存，确认丢弃改动并关闭？')) return
+  showModal.value = false
+  resetForm()
 }
 
 function buildPayload() {
@@ -277,25 +300,54 @@ async function onSave() {
   }
 
   saving.value = true
+  setWriting(true)
   try {
     if (editing.value) await updateGatewayRoutingRule(editing.value, payload)
     else await createGatewayRoutingRule(payload)
     showModal.value = false
+    resetForm()
+    queryCache.invalidate('gateway')
     await load(1)
   } catch (e) {
     formError.value = e.response?.data?.detail || '保存失败'
   } finally {
     saving.value = false
+    setWriting(false)
   }
 }
 
 async function onDelete(r) {
   if (!confirm(`确认删除规则「${r.model_pattern}」？`)) return
-  try { await deleteGatewayRoutingRule(r.id); await load(1) }
-  catch (e) { errorMsg.value = e.response?.data?.detail || '删除失败' }
+  setWriting(true)
+  try {
+    await deleteGatewayRoutingRule(r.id)
+    queryCache.invalidate('gateway')
+    await load(1)
+  } catch (e) {
+    errorMsg.value = e.response?.data?.detail || '删除失败'
+  } finally {
+    setWriting(false)
+  }
 }
 
-onMounted(() => { load(); loadUsers() })
+// ---- 弹窗草稿源（scope=rules，kind=modal）：跨模块/离页导航拦截，丢弃即关闭还原 ----
+const gwRegisterSource = inject('gwRegisterSource', null)
+const gwUnregisterSource = inject('gwUnregisterSource', null)
+const gwSetWriting = inject('gwSetWriting', null)
+function setWriting(v) { if (gwSetWriting) gwSetWriting(v) }
+const MODAL_ID = 'rule-form'
+function discardModal() { showModal.value = false; resetForm() }
+
+async function refresh(force = 0) { return load(force === 1 ? 1 : 0) }
+defineExpose({ refresh })
+
+onMounted(() => {
+  load()
+  if (gwRegisterSource) gwRegisterSource({ id: MODAL_ID, scope: 'rules', kind: 'modal', label: '规则编辑弹窗', isDirty: formDirty, discard: discardModal })
+})
+onActivated(() => { active = true; load(0) })
+onDeactivated(() => { active = false; loadSeq++ })
+onUnmounted(() => { if (gwUnregisterSource) gwUnregisterSource(MODAL_ID) })
 </script>
 
 <style scoped>
@@ -341,6 +393,8 @@ onMounted(() => { load(); loadUsers() })
 .pb-hint strong { color: var(--color-text); }
 
 .reg-hint { font-size: 12px; color: #b8802a; background: #fdf0d9; padding: 8px 10px; border-radius: 6px; }
+.reg-hint.err { color: #c0392b; background: #fbe4e3; }
+.table-scroll { overflow-x: auto; }
 .check-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 180px; overflow-y: auto; border: 1px solid var(--color-border); border-radius: 8px; padding: 8px; background: #fff; }
 .check-item { display: flex; align-items: center; gap: 5px; font-size: 12px; padding: 3px 8px; border-radius: 6px; background: #f7f2ea; cursor: pointer; }
 .check-item em { font-style: normal; color: var(--color-text-secondary); font-size: 11px; }

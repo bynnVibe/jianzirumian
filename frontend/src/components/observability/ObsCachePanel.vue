@@ -5,7 +5,12 @@
         语义缓存监控（命中率 / 时延与 Token 对比 / 节省 / 空间占用）
         <span class="cache-state" :class="data?.enabled ? 'on' : 'off'">{{ data?.enabled ? '缓存已启用' : '缓存未启用' }}</span>
       </span>
-      <button class="btn btn-ghost sm" :disabled="loading" @click="load(true)">{{ loading ? '加载中…' : '刷新' }}</button>
+      <div class="cache-head-actions">
+        <div class="range-switch" role="group" aria-label="缓存统计区间">
+          <button v-for="d in [7, 30]" :key="d" class="range-btn" :class="{ active: days === d }" :disabled="loading" @click="setDays(d)">{{ d }}天</button>
+        </div>
+        <button class="btn btn-ghost sm" :disabled="loading" @click="load(true)">{{ loading ? '加载中…' : '刷新' }}</button>
+      </div>
     </div>
     <p class="cache-sub">
       v2 仅复用通过上下文和证据校验的个人答案，知识检索仍会执行。命中率只统计符合缓存条件的请求；命中不续期。节省为估算值，不是实际账单，验证可能消耗模型 Token。详情已脱敏。
@@ -105,15 +110,18 @@
 </template>
 
 <script setup>
-import { ref, watch, onMounted } from 'vue'
+import { ref, onMounted, onActivated } from 'vue'
 import { getObsCacheMonitor } from '@/api'
+import { TTL_MONITOR } from '@/stores/queryCache'
 
-const props = defineProps({ days: { type: Number, default: 7 } })
-
+// 缓存监控有自己的 7/30 天口径，不复用页面全局区间
+const days = ref(7)
 const data = ref(null)
 const loading = ref(false)
 const errorMsg = ref('')
 const expanded = ref(new Set())
+let loadedAt = 0
+let requestId = 0
 
 function reasonLabel(reason) {
   return ({ force_refresh: '用户强制刷新', web_search_enabled: '联网模式', dynamic_query: '动态问题', dependency_changed: '依赖变化', permission_changed: '权限变化', expired: '有效期已过', signing_not_configured: '未配置签名密钥', invalid_contract: '无有效合同', conversation_context: '多轮上下文', personalized_context: '个性化上下文', freshness_unverified: '时效尚未验证', tool_execution: '实际工具执行', disabled: '缓存已关闭' })[reason] || reason
@@ -133,20 +141,34 @@ function toggle(id) {
 }
 
 async function load(refresh = false) {
+  const d = days.value
+  const id = ++requestId
   loading.value = true
   errorMsg.value = ''
   try {
-    const res = await getObsCacheMonitor(props.days, refresh ? 1 : 0)
+    const res = await getObsCacheMonitor(d, refresh ? 1 : 0)
+    if (id !== requestId) return
     data.value = res.data
+    loadedAt = Date.now()
   } catch (e) {
-    errorMsg.value = e.response?.data?.detail || '加载缓存监控失败'
+    if (id === requestId) errorMsg.value = e.response?.data?.detail || '加载缓存监控失败'
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
-watch(() => props.days, () => load())
+function setDays(d) {
+  if (days.value === d) return
+  days.value = d
+  load()
+}
+
 onMounted(() => load())
+// KeepAlive 回页：超过有效期才重验，保留当前区间与展开状态
+onActivated(() => {
+  if (loadedAt && Date.now() - loadedAt > TTL_MONITOR) load()
+})
+defineExpose({ load })
 </script>
 
 <style scoped>
@@ -157,6 +179,11 @@ onMounted(() => load())
 .cache-state.on { background: #e4f4e8; color: #3d8b52; }
 .cache-state.off { background: #eee9e2; color: #8a7e72; }
 .cache-sub { font-size: 11.5px; color: var(--color-text-secondary); line-height: 1.6; margin: 0 0 12px; }
+.cache-head-actions { display: flex; align-items: center; gap: 8px; }
+.range-switch { display: flex; border: 1px solid var(--color-border); border-radius: 8px; overflow: hidden; }
+.range-btn { padding: 5px 10px; font-size: 12px; border: none; background: #fff; color: var(--color-text-secondary); cursor: pointer; }
+.range-btn.active { background: var(--color-primary-light); color: var(--color-primary); font-weight: 600; }
+.range-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .inline-error { color: #d9534f; font-size: 12.5px; margin: 6px 0; }
 .empty-hint { color: var(--color-text-secondary); font-size: 12.5px; padding: 14px 0; text-align: center; }
 

@@ -6,8 +6,10 @@
     父容器 App.vue .main-content 为 100vh + overflow:hidden，本布局自行承担内部滚动分配。
   -->
   <div class="admin-console">
-    <!-- ============ 左侧专属导航 ============ -->
-    <aside class="console-nav">
+    <!-- 窄屏抽屉遮罩：点击关闭导航 -->
+    <div v-if="navOpen" class="console-nav-mask" @click="navOpen = false"></div>
+    <!-- ============ 左侧专属导航（窄屏为抽屉） ============ -->
+    <aside class="console-nav" :class="{ open: navOpen }">
       <div class="console-brand">
         <div class="console-brand-icon">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
@@ -142,7 +144,20 @@
     <!-- ============ 右侧主体 ============ -->
     <section class="console-main">
       <header class="console-topbar">
-        <h2 class="console-topbar-title">{{ currentTitle }}</h2>
+        <div class="console-topbar-left">
+          <!-- 窄屏抽屉开关：桌面隐藏 -->
+          <button
+            class="console-nav-toggle"
+            :aria-expanded="navOpen ? 'true' : 'false'"
+            aria-label="切换管理导航"
+            @click="navOpen = !navOpen"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
+              <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
+            </svg>
+          </button>
+          <h2 class="console-topbar-title">{{ currentTitle }}</h2>
+        </div>
         <!-- 仅管理员可返回正常使用界面；运维无正常界面入口 -->
         <button v-if="auth.isAdmin" class="console-back-btn" @click="router.push('/chat')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
@@ -206,7 +221,7 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { updateProfile } from '@/api'
@@ -214,6 +229,10 @@ import { updateProfile } from '@/api'
 const router = useRouter()
 const route = useRoute()
 const auth = useAuthStore()
+
+// ---- 窄屏导航抽屉：默认收起，切换子页后自动关闭，避免遮罩挡住内容 ----
+const navOpen = ref(false)
+watch(() => route.fullPath, () => { navOpen.value = false })
 
 const roleLabel = computed(() =>
   auth.isAdmin ? '管理员' : (auth.isOps ? '运维' : '普通用户')
@@ -517,10 +536,36 @@ async function saveProfile() {
   flex-shrink: 0;
 }
 
+.console-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.console-nav-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border: 1px solid var(--color-border);
+  background: white;
+  border-radius: 8px;
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.console-nav-mask { display: none; }
+
 .console-topbar-title {
   font-size: 17px;
   font-weight: 700;
   color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .console-back-btn {
@@ -686,10 +731,33 @@ async function saveProfile() {
   background: #b71c1c;
 }
 
-/* ---- 移动端：导航收窄 ---- */
+/* ---- 移动端：导航收为抽屉，内容区获得全宽 ---- */
 @media (max-width: 768px) {
   .console-nav {
-    width: 200px;
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 60;
+    width: 240px;
+    max-width: 82vw;
+    transform: translateX(-100%);
+    transition: transform 0.22s ease;
   }
+  .console-nav.open {
+    transform: translateX(0);
+    box-shadow: 0 0 24px rgba(0, 0, 0, 0.18);
+  }
+  .console-nav-mask {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    background: rgba(0, 0, 0, 0.35);
+  }
+  .console-nav-toggle { display: flex; }
+  .console-topbar { padding: 12px 16px; }
+  .console-topbar-title { font-size: 15px; }
+  .console-back-btn { padding: 7px 10px; font-size: 12px; }
 }
 </style>

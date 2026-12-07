@@ -109,8 +109,9 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onActivated } from 'vue'
 import { getObsLogs, getObsLogsMeta } from '@/api'
+import { TTL_MONITOR } from '@/stores/queryCache'
 
 defineEmits(['open-trace'])
 
@@ -130,6 +131,8 @@ const offset = ref(0)
 const loading = ref(false)
 const errorMsg = ref('')
 const detail = ref(null)
+let loadedAt = 0
+let requestId = 0
 
 function openDetail(it) { detail.value = it }
 
@@ -147,6 +150,7 @@ onMounted(async () => {
 
 async function reload() {
   if (!date.value) { items.value = []; total.value = 0; return }
+  const id = ++requestId
   loading.value = true
   errorMsg.value = ''
   try {
@@ -158,16 +162,25 @@ async function reload() {
       limit: LIMIT,
       offset: offset.value,
     })
+    if (id !== requestId) return
     items.value = res.data.items || []
     total.value = res.data.total || 0
+    loadedAt = Date.now()
   } catch (err) {
+    if (id !== requestId) return
     errorMsg.value = err.response?.data?.detail || err.message || '日志查询失败'
     items.value = []
     total.value = 0
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
+
+// KeepAlive 回页：超过有效期才重验，保留日期/用户/级别/关键词与分页
+onActivated(() => {
+  if (loadedAt && Date.now() - loadedAt > TTL_MONITOR) reload()
+})
+defineExpose({ reload })
 
 function page(dir) {
   offset.value = Math.max(0, offset.value + dir * LIMIT)

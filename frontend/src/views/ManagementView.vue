@@ -19,7 +19,7 @@
               </svg>
               模型配置已合并至「模型网关」
             </h2>
-            <button class="btn btn-primary" @click="$router.push('/admin/gateway')">前往模型网关</button>
+            <button class="btn btn-primary" @click="$router.push('/admin/gateway?tab=dashboard&section=overview')">前往模型网关</button>
           </div>
           <p class="section-desc">
             原「LLM 语言模型」「知识助手模型」「OpenRouter 免费模型」三个配置区块已整体合并到模型网关（/admin/gateway），系统各模块的模型调用统一按网关「业务路由」解析：
@@ -73,7 +73,7 @@
             <p class="section-desc">该网络 OCR 的连接配置（地址 / 密钥 / 模型）已统一迁移至「模型网关 · 上游管理」，本页仅保留只读现状与引擎类型切换。</p>
           </div>
           <div v-if="isGatewayManaged('ocr')" class="section-actions">
-            <button class="btn btn-primary" @click="$router.push('/admin/gateway?tab=upstreams')">前往模型网关 · 上游管理</button>
+            <button class="btn btn-primary" @click="$router.push('/admin/gateway?tab=upstreams&section=ocr')">前往模型网关 · 上游管理</button>
           </div>
           <!-- 参数在线配置（仅 local 引擎；网络 provider 已迁至网关） -->
           <div v-if="!isGatewayManaged('ocr') && currentParamFields('ocr').length" class="param-panel">
@@ -248,7 +248,7 @@
             <p class="section-desc">网络 Embedding 的连接配置（地址 / 密钥 / 模型）已统一迁移至「模型网关 · 上游管理」，上方为只读现状，本页仅保留模型类型切换。</p>
           </div>
           <div v-if="isGatewayManaged('embedding')" class="section-actions">
-            <button class="btn btn-primary" @click="$router.push('/admin/gateway?tab=upstreams')">前往模型网关 · 上游管理</button>
+            <button class="btn btn-primary" @click="$router.push('/admin/gateway?tab=upstreams&section=embedding')">前往模型网关 · 上游管理</button>
           </div>
           <div v-if="!isGatewayManaged('embedding')" class="section-actions">
             <button
@@ -311,7 +311,7 @@
             <p class="section-desc">该网络 ReRank 的连接配置（地址 / 密钥 / 模型）已统一迁移至「模型网关 · 上游管理」，本页仅保留只读现状与引擎类型切换（本地 CrossEncoder 仍在下方配置）。</p>
           </div>
           <div v-if="isGatewayManaged('rerank')" class="section-actions">
-            <button class="btn btn-primary" @click="$router.push('/admin/gateway?tab=upstreams')">前往模型网关 · 上游管理</button>
+            <button class="btn btn-primary" @click="$router.push('/admin/gateway?tab=upstreams&section=rerank')">前往模型网关 · 上游管理</button>
           </div>
           <!-- 参数在线配置（仅 local 引擎；网络 DashScope 已迁至网关） -->
           <div v-if="!isGatewayManaged('rerank') && currentParamFields('rerank').length" class="param-panel">

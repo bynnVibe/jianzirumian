@@ -10,7 +10,7 @@
         </p>
       </div>
       <div class="head-actions">
-        <button class="btn btn-ghost" @click="openImport">从 OpenRouter 导入免费模型</button>
+        <button v-if="section === 'llm'" class="btn btn-ghost" @click="openImport">从 OpenRouter 导入免费模型</button>
         <button class="btn btn-primary" @click="openCreate">+ 添加上游</button>
       </div>
     </div>
@@ -18,30 +18,23 @@
     <p v-if="errorMsg" class="err-tip">{{ errorMsg }}</p>
     <div v-if="loading" class="mini-loading">加载上游中…</div>
 
-    <div v-else-if="!upstreams.length" class="mini-empty">
-      还没有上游。添加一个上游并填写模型列表后，即可在「路由规则」中被选用对外提供网关服务。
-    </div>
-
     <template v-else>
       <div class="count-line">
         共 {{ upstreams.length }} 个上游
-        <span v-for="g in groups" :key="g.key" class="count-seg">· {{ g.label }} {{ g.items.length }}</span>
+        <span class="count-seg">· 当前类别 {{ currentLabel }} {{ currentItems.length }} 个</span>
       </div>
-      <div v-for="g in groups" :key="g.key" class="cat-group">
-        <button type="button" class="cat-head" @click="toggleCat(g.key)">
-          <svg class="chevron" :class="{ open: !collapsed[g.key] }" viewBox="0 0 24 24" fill="none"
-               stroke="currentColor" stroke-width="2" width="16" height="16"><polyline points="9 18 15 12 9 6"/></svg>
-          <span class="cat-title">{{ g.label }} 模型</span>
-          <span class="cat-badge">{{ g.items.length }}</span>
-        </button>
-        <table v-show="!collapsed[g.key]" class="up-table">
+      <div v-if="!currentItems.length" class="mini-empty sm">
+        该类别暂无上游，点击「+ 添加上游」并选择类别「{{ currentLabel }}」。
+      </div>
+      <div v-else class="table-scroll">
+        <table class="up-table">
           <thead>
             <tr>
               <th>名称</th><th>层级</th><th>状态</th><th class="num">权重</th>
               <th class="num">延迟</th><th class="num">模型数</th><th class="act">操作</th>
             </tr>
           </thead>
-          <tbody v-for="u in g.items" :key="u.id">
+          <tbody v-for="u in currentItems" :key="u.id">
             <tr :class="{ 'row-disabled': !u.enabled }">
               <td>
                 <div class="up-name">{{ u.name }}</div>
@@ -89,9 +82,6 @@
             </tr>
           </tbody>
         </table>
-        <div v-if="!collapsed[g.key] && !g.items.length" class="mini-empty sm">
-          该类别暂无上游，点击「+ 添加上游」并选择类别「{{ g.label }}」。
-        </div>
       </div>
     </template>
 
@@ -100,7 +90,7 @@
       <div class="modal">
         <div class="modal-head">
           <h3 class="modal-title">{{ editing ? '编辑上游' : '添加上游' }}</h3>
-          <button class="modal-close" title="关闭" @click="showModal = false">×</button>
+          <button class="modal-close" title="关闭" @click="closeModal">×</button>
         </div>
         <div class="form-grid">
           <label class="field span-2">
@@ -161,7 +151,7 @@
         </div>
         <p v-if="formError" class="err-tip">{{ formError }}</p>
         <div class="modal-actions">
-          <button class="btn btn-ghost" @click="showModal = false">取消</button>
+          <button class="btn btn-ghost" @click="closeModal">取消</button>
           <button class="btn btn-primary" :disabled="saving" @click="onSave">{{ saving ? '保存中…' : '保存' }}</button>
         </div>
       </div>
@@ -172,7 +162,7 @@
       <div class="modal">
         <div class="modal-head">
           <h3 class="modal-title">从 OpenRouter 导入免费模型</h3>
-          <button class="modal-close" title="关闭" @click="showImport = false">×</button>
+          <button class="modal-close" title="关闭" @click="closeImport">×</button>
         </div>
         <div class="import-head">
           <input v-model.trim="importName" class="field-input" placeholder="新上游名称" style="flex:1" />
@@ -192,7 +182,7 @@
         </div>
         <p v-if="formError" class="err-tip">{{ formError }}</p>
         <div class="modal-actions">
-          <button class="btn btn-ghost" @click="showImport = false">取消</button>
+          <button class="btn btn-ghost" @click="closeImport">取消</button>
           <button class="btn btn-primary" :disabled="saving" @click="onImport">
             {{ saving ? '导入中…' : `导入 ${importSelected.length} 个模型` }}
           </button>
@@ -203,7 +193,8 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, onActivated, onDeactivated, onUnmounted, inject, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { useQueryCacheStore } from '@/stores/queryCache'
 import {
   listGatewayUpstreams, createGatewayUpstream, updateGatewayUpstream,
@@ -211,6 +202,8 @@ import {
   resetGatewayUpstreamHealth, listOpenRouterFreeModels,
 } from '@/api'
 
+const props = defineProps({ section: { type: String, default: 'llm' } })
+const router = useRouter()
 const upstreams = ref([])
 const protocols = ref(['openai'])
 const tiers = ref(['paid', 'free', 'subscription'])
@@ -218,17 +211,14 @@ const loading = ref(true)
 const errorMsg = ref('')
 const testing = ref('')
 const testResults = ref({})
+let active = true
+let loadSeq = 0
 
-// 上游分类（后端 GET /upstreams 返回 categories/category_labels）：按类别分组折叠展示
+// 上游分类（后端 GET /upstreams 返回 categories/category_labels）：三分区下按当前子项展示单一类别
 const categories = ref(['llm', 'ocr', 'embedding', 'rerank'])
 const categoryLabels = ref({ llm: 'LLM', ocr: 'OCR', embedding: 'Embedding', rerank: 'ReRank' })
-const collapsed = reactive({})
-const groups = computed(() => categories.value.map((key) => ({
-  key,
-  label: categoryLabels.value[key] || key,
-  items: upstreams.value.filter((u) => (u.category || 'llm') === key),
-})))
-function toggleCat(key) { collapsed[key] = !collapsed[key] }
+const currentItems = computed(() => upstreams.value.filter((u) => (u.category || 'llm') === props.section))
+const currentLabel = computed(() => categoryLabels.value[props.section] || props.section)
 
 const showModal = ref(false)
 const editing = ref(null)
@@ -262,29 +252,38 @@ function applyUpstreams(data) {
 
 // 列表经统一查询缓存：热切换先展示缓存，写操作后 force 重拉
 async function load(force = 0) {
+  const seq = ++loadSeq
   loading.value = true
   errorMsg.value = ''
   try {
     const data = await queryCache.cachedGet('gateway', { kind: 'upstreams' },
       async () => (await listGatewayUpstreams()).data,
-      { force: !!force, onRevalidate: applyUpstreams })
-    applyUpstreams(data)
+      { force: !!force, onRevalidate: (d) => { if (seq === loadSeq && active) applyUpstreams(d) } })
+    if (seq === loadSeq && active) applyUpstreams(data)
   } catch (e) {
-    errorMsg.value = e.response?.data?.detail || '加载上游失败'
+    if (seq === loadSeq && active) errorMsg.value = e.response?.data?.detail || '加载上游失败'
   } finally {
-    loading.value = false
+    if (seq === loadSeq && active) loading.value = false
   }
 }
 
 function resetForm() {
   Object.assign(form, {
-    name: '', protocol: 'openai', base_url: '', api_key: '', tier: 'paid', category: 'llm',
+    name: '', protocol: 'openai', base_url: '', api_key: '', tier: 'paid', category: props.section || 'llm',
     modelsText: '', toolModelsText: '', weight: 100, enabled: true, remark: '',
     has_api_key: false, api_key_masked: '',
   })
 }
+// 弹窗草稿基线（不含一次性明文 api_key，明文离开即清空，不参与判脏快照）
+const formBaseline = ref('')
+function formSnapshot() {
+  const { api_key, ...rest } = form
+  return JSON.stringify(rest)
+}
+function formDirty() { return showModal.value && (formSnapshot() !== formBaseline.value || !!form.api_key) }
 function openCreate() {
   editing.value = null; resetForm(); formError.value = ''
+  formBaseline.value = formSnapshot()
   showModal.value = true
 }
 function openEdit(u) {
@@ -298,7 +297,14 @@ function openEdit(u) {
     has_api_key: !!u.has_api_key, api_key_masked: u.api_key_masked || '',
   })
   formError.value = ''
+  formBaseline.value = formSnapshot()
   showModal.value = true
+}
+// 取消/关闭：有改动先「丢弃 / 留下」；关闭即清空厂商 Key 明文
+function closeModal() {
+  if (formDirty() && !confirm('编辑内容未保存，确认丢弃改动并关闭？')) return
+  showModal.value = false
+  resetForm()
 }
 
 function buildPayload() {
@@ -315,50 +321,89 @@ async function onSave() {
   formError.value = ''
   const payload = buildPayload()
   if (!payload.api_key) delete payload.api_key // 留空表示不修改
+  const targetCategory = payload.category
   saving.value = true
+  setWriting(true)
   try {
     if (editing.value) await updateGatewayUpstream(editing.value, payload)
     else await createGatewayUpstream(payload)
     showModal.value = false
+    resetForm() // 清空厂商 Key 明文
+    queryCache.invalidate('gateway')
     await load(1)
+    // 改变类别后导航到目标类别，避免记录看似消失（同模块切换不弹守卫）
+    if (targetCategory && targetCategory !== props.section) {
+      router.push({ query: { ...router.currentRoute.value.query, tab: 'upstreams', section: targetCategory } })
+    }
   } catch (e) {
     formError.value = e.response?.data?.detail || '保存失败'
   } finally {
     saving.value = false
+    setWriting(false)
   }
 }
 
 async function onWeightChange(u, ev) {
   const w = Math.max(1, Number(ev.target.value) || 1)
+  setWriting(true)
   try {
     await updateGatewayUpstream(u.id, { weight: w })
+    queryCache.invalidate('gateway')
     await load(1)
   } catch (e) {
     errorMsg.value = e.response?.data?.detail || '权重更新失败'
+  } finally {
+    setWriting(false)
   }
 }
 
 async function onToggleEnabled(u) {
-  try { await updateGatewayUpstream(u.id, { enabled: !u.enabled }); await load(1) }
-  catch (e) { errorMsg.value = e.response?.data?.detail || '操作失败' }
+  setWriting(true)
+  try {
+    await updateGatewayUpstream(u.id, { enabled: !u.enabled })
+    queryCache.invalidate('gateway')
+    await load(1)
+  } catch (e) {
+    errorMsg.value = e.response?.data?.detail || '操作失败'
+  } finally {
+    setWriting(false)
+  }
 }
 
 async function onClone(u) {
-  try { await cloneGatewayUpstream(u.id); await load(1) }
-  catch (e) { errorMsg.value = e.response?.data?.detail || '克隆失败' }
+  setWriting(true)
+  try {
+    await cloneGatewayUpstream(u.id)
+    queryCache.invalidate('gateway')
+    await load(1)
+  } catch (e) {
+    errorMsg.value = e.response?.data?.detail || '克隆失败'
+  } finally {
+    setWriting(false)
+  }
 }
 
 async function onDelete(u) {
   if (!confirm(`确认删除上游「${u.name}」？相关路由规则将自动移除该上游。`)) return
-  try { await deleteGatewayUpstream(u.id); await load(1) }
-  catch (e) { errorMsg.value = e.response?.data?.detail || '删除失败' }
+  setWriting(true)
+  try {
+    await deleteGatewayUpstream(u.id)
+    queryCache.invalidate('gateway')
+    await load(1)
+  } catch (e) {
+    errorMsg.value = e.response?.data?.detail || '删除失败'
+  } finally {
+    setWriting(false)
+  }
 }
 
 async function onTest(u) {
   testing.value = u.id
+  setWriting(true)
   try {
     const res = await testGatewayUpstream(u.id)
     testResults.value = { ...testResults.value, [u.id]: res.data }
+    queryCache.invalidate('gateway'); queryCache.invalidate('usage')
     await load(1)
   } catch (e) {
     testResults.value = {
@@ -367,19 +412,38 @@ async function onTest(u) {
     }
   } finally {
     testing.value = ''
+    setWriting(false)
   }
 }
 
 async function onResetHealth(u) {
-  try { await resetGatewayUpstreamHealth(u.id); await load(1) }
-  catch (e) { errorMsg.value = e.response?.data?.detail || '重置失败' }
+  setWriting(true)
+  try {
+    await resetGatewayUpstreamHealth(u.id)
+    queryCache.invalidate('gateway')
+    await load(1)
+  } catch (e) {
+    errorMsg.value = e.response?.data?.detail || '重置失败'
+  } finally {
+    setWriting(false)
+  }
 }
 
+const importBaseline = ref('')
+function importDirty() {
+  return showImport.value && (importSelected.value.length > 0 || importName.value !== importBaseline.value)
+}
 function openImport() {
   formError.value = ''
   importSelected.value = []
+  importBaseline.value = importName.value
   showImport.value = true
   if (!freeModels.value.length) loadFree()
+}
+function closeImport() {
+  if (importDirty() && !confirm('导入选择未提交，确认丢弃并关闭？')) return
+  showImport.value = false
+  importSelected.value = []
 }
 async function loadFree() {
   importLoading.value = true
@@ -397,6 +461,7 @@ async function onImport() {
   formError.value = ''
   if (!importSelected.value.length) { formError.value = '请至少勾选一个模型'; return }
   saving.value = true
+  setWriting(true)
   try {
     await createGatewayUpstream({
       name: importName.value || 'OpenRouter 免费模型',
@@ -405,15 +470,45 @@ async function onImport() {
       remark: '从 OpenRouter 免费列表导入',
     })
     showImport.value = false
+    importSelected.value = []
+    queryCache.invalidate('gateway')
     await load(1)
   } catch (e) {
     formError.value = e.response?.data?.detail || '导入失败'
   } finally {
     saving.value = false
+    setWriting(false)
   }
 }
 
-onMounted(() => load())
+// ---- 弹窗草稿源（scope=upstreams，kind=modal）+ 敏感值生命周期 ----
+const gwRegisterSource = inject('gwRegisterSource', null)
+const gwUnregisterSource = inject('gwUnregisterSource', null)
+const gwSetWriting = inject('gwSetWriting', null)
+function setWriting(v) { if (gwSetWriting) gwSetWriting(v) }
+function discardForm() { showModal.value = false; resetForm() }
+function discardImport() { showImport.value = false; importSelected.value = [] }
+// 停用/卸载清空厂商 Key 明文，迟到响应不得重现（load 仅返回掩码）
+function clearSecrets() { form.api_key = '' }
+
+async function refresh(force = 0) { return load(force === 1 ? 1 : 0) }
+defineExpose({ refresh })
+
+watch(() => props.section, () => { errorMsg.value = '' })
+
+onMounted(() => {
+  load()
+  if (gwRegisterSource) {
+    gwRegisterSource({ id: 'upstream-form', scope: 'upstreams', kind: 'modal', label: '上游编辑弹窗', isDirty: formDirty, discard: discardForm })
+    gwRegisterSource({ id: 'upstream-import', scope: 'upstreams', kind: 'modal', label: '免费模型导入', isDirty: importDirty, discard: discardImport })
+  }
+})
+onActivated(() => { active = true; load(0) })
+onDeactivated(() => { active = false; loadSeq++; clearSecrets() })
+onUnmounted(() => {
+  clearSecrets()
+  if (gwUnregisterSource) { gwUnregisterSource('upstream-form'); gwUnregisterSource('upstream-import') }
+})
 </script>
 
 <style scoped>
@@ -425,6 +520,7 @@ onMounted(() => load())
 
 .count-line { font-size: 12.5px; color: var(--color-text-secondary); margin-bottom: 8px; }
 .count-seg { margin-left: 6px; }
+.table-scroll { overflow-x: auto; }
 .cat-group { margin-bottom: 14px; }
 .cat-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 9px 12px; background: #f7f2ea; border: 1px solid var(--color-border); border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 700; color: var(--color-text); }
 .cat-head:hover { border-color: var(--color-primary); }

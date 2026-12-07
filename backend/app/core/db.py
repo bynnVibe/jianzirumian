@@ -2027,6 +2027,164 @@ def init_db(conn: sqlite3.Connection):
         conn.execute("UPDATE chat_session_summaries SET compact_kind='auto_compact' WHERE compact_kind='window80'")
         conn.execute("INSERT INTO schema_migrations VALUES ('context_compact_v2',?)",
                      (datetime.now().isoformat(),))
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version='agent_eval_enterprise_v1'").fetchone():
+        # Agent 评测企业知识问答融合（参考华为云评估实践四章）：
+        # - eval_cases/candidates 补 agent_spec（schema_version=2 结构化规格）；
+        # - eval_dataset_versions：发布不可变用例快照（黄金集版本化）；
+        # - agent_eval_profiles / profile_versions：评估器组合草稿与发布版本；
+        # - agent_eval_metric_results：动态指标结果（OK/NA/ERROR/MISSING_INPUT，
+        #   分值可空，不再把未评估落 0）；agent_eval_evidence：结构化证据（不截坏 JSON）；
+        # - agent_eval_reviews：追加式人工复核（原分不覆盖）；
+        # - agent_eval_online_work：在线采样按 trace 去重（终态扫描，不漏晚结束 trace）；
+        # - agent_eval_runs 补快照/预算/心跳/取消/基线列；旧列保留只作兼容（legacy）。
+        ds_cols2 = {r[1] for r in conn.execute("PRAGMA table_info(eval_datasets)")}
+        if "lifecycle" not in ds_cols2:
+            conn.execute("ALTER TABLE eval_datasets ADD COLUMN lifecycle TEXT NOT NULL DEFAULT 'draft'")
+        case_cols2 = {r[1] for r in conn.execute("PRAGMA table_info(eval_cases)")}
+        for col, ddl in (("agent_spec", "TEXT NOT NULL DEFAULT '{}'"),
+                         ("schema_version", "INTEGER NOT NULL DEFAULT 1")):
+            if col not in case_cols2:
+                conn.execute(f"ALTER TABLE eval_cases ADD COLUMN {col} {ddl}")
+        cand_cols = {r[1] for r in conn.execute("PRAGMA table_info(eval_case_candidates)")}
+        if "agent_spec" not in cand_cols:
+            conn.execute("ALTER TABLE eval_case_candidates ADD COLUMN agent_spec TEXT NOT NULL DEFAULT '{}'")
+        run_cols2 = {r[1] for r in conn.execute("PRAGMA table_info(agent_eval_runs)")}
+        for col, ddl in (("schema_version", "INTEGER NOT NULL DEFAULT 1"),
+                         ("snapshot", "TEXT NOT NULL DEFAULT '{}'"),
+                         ("dataset_version_id", "TEXT NOT NULL DEFAULT ''"),
+                         ("profile_version_id", "TEXT NOT NULL DEFAULT ''"),
+                         ("budget", "TEXT NOT NULL DEFAULT '{}'"),
+                         ("heartbeat_at", "TEXT NOT NULL DEFAULT ''"),
+                         ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
+                         ("base_run_id", "TEXT NOT NULL DEFAULT ''")):
+            if col not in run_cols2:
+                conn.execute(f"ALTER TABLE agent_eval_runs ADD COLUMN {col} {ddl}")
+        ares_cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_eval_results)")}
+        for col, ddl in (("schema_version", "INTEGER NOT NULL DEFAULT 1"),
+                         ("exec_status", "TEXT NOT NULL DEFAULT ''"),
+                         ("spec_json", "TEXT NOT NULL DEFAULT '{}'"),
+                         ("trajectory_match_v2", "INTEGER")):
+            if col not in ares_cols:
+                conn.execute(f"ALTER TABLE agent_eval_results ADD COLUMN {col} {ddl}")
+        aon_cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_online_evals)")}
+        if "schema_version" not in aon_cols:
+            conn.execute("ALTER TABLE agent_online_evals ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS eval_dataset_versions (
+                id          TEXT PRIMARY KEY,
+                dataset_id  TEXT NOT NULL,
+                version     INTEGER NOT NULL,
+                cases_json  TEXT NOT NULL DEFAULT '[]',
+                note        TEXT NOT NULL DEFAULT '',
+                created_by  TEXT NOT NULL DEFAULT '',
+                created_at  TEXT NOT NULL,
+                UNIQUE(dataset_id, version)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_eval_profiles (
+                id          TEXT PRIMARY KEY,
+                name        TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                status      TEXT NOT NULL DEFAULT 'draft',
+                config      TEXT NOT NULL DEFAULT '{}',
+                created_by  TEXT NOT NULL DEFAULT '',
+                created_at  TEXT NOT NULL,
+                updated_at  TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_eval_profile_versions (
+                id          TEXT PRIMARY KEY,
+                profile_id  TEXT NOT NULL,
+                version     INTEGER NOT NULL,
+                config_json TEXT NOT NULL DEFAULT '{}',
+                created_by  TEXT NOT NULL DEFAULT '',
+                created_at  TEXT NOT NULL,
+                UNIQUE(profile_id, version)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_eval_metric_results (
+                id          TEXT PRIMARY KEY,
+                owner_kind  TEXT NOT NULL,
+                owner_id    TEXT NOT NULL,
+                metric      TEXT NOT NULL,
+                score       REAL,
+                state       TEXT NOT NULL DEFAULT 'OK',
+                direction   TEXT NOT NULL DEFAULT 'higher',
+                threshold   REAL,
+                required    INTEGER NOT NULL DEFAULT 0,
+                detail      TEXT NOT NULL DEFAULT '{}',
+                created_at  TEXT NOT NULL,
+                UNIQUE(owner_kind, owner_id, metric)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_metric_owner"
+                     " ON agent_eval_metric_results(owner_kind, owner_id)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_eval_evidence (
+                id          TEXT PRIMARY KEY,
+                owner_kind  TEXT NOT NULL,
+                owner_id    TEXT NOT NULL,
+                kind        TEXT NOT NULL,
+                payload     TEXT NOT NULL DEFAULT '{}',
+                truncated   INTEGER NOT NULL DEFAULT 0,
+                created_at  TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_evidence_owner"
+                     " ON agent_eval_evidence(owner_kind, owner_id)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_eval_reviews (
+                id          TEXT PRIMARY KEY,
+                owner_kind  TEXT NOT NULL,
+                owner_id    TEXT NOT NULL,
+                metric      TEXT NOT NULL,
+                old_score   REAL,
+                new_score   REAL,
+                reason      TEXT NOT NULL DEFAULT '',
+                reviewer    TEXT NOT NULL DEFAULT '',
+                created_at  TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_reviews_owner"
+                     " ON agent_eval_reviews(owner_kind, owner_id)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_eval_online_work (
+                trace_id     TEXT PRIMARY KEY,
+                state        TEXT NOT NULL DEFAULT 'skipped',
+                eval_id      TEXT NOT NULL DEFAULT '',
+                processed_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_online_work_state"
+                     " ON agent_eval_online_work(state, processed_at)")
+        conn.execute("INSERT INTO schema_migrations VALUES ('agent_eval_enterprise_v1',?)",
+                     (datetime.now().isoformat(),))
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version = 'prompt_skill_agent_link_v1'").fetchone():
+        # Prompt·Skill 快速 A/B 与完整 Agent 回归区分：记录关联的基线/候选真实运行，
+        # 静态评估与检索→生成 A/B 不代替 Agent 回归结论。
+        ps_cols = {r[1] for r in conn.execute("PRAGMA table_info(prompt_skill_evals)")}
+        for col in ("baseline_run_id", "candidate_run_id"):
+            if col not in ps_cols:
+                conn.execute(f"ALTER TABLE prompt_skill_evals ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+        conn.execute("INSERT INTO schema_migrations VALUES ('prompt_skill_agent_link_v1',?)",
+                     (datetime.now().isoformat(),))
     from app.core.cache_schema import migrate as migrate_cache
     migrate_cache(conn)
     from app.core.cache_schema import migrate_profile as migrate_cache_profile

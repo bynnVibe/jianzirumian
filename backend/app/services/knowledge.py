@@ -239,17 +239,24 @@ class KnowledgeService:
         return output
 
     @staticmethod
-    def retrieve_for_user(query: str, user_id: str) -> list:
+    def retrieve_for_user(query: str, user_id: str, kb_ids=None) -> list:
         """按主题知识库路由检索：
 
         - 可见库 ≤ 3 个：全量检索，结果直接进 reranker
         - 可见库 > 3 个：大范围检索后按 kb_id 聚合相关度，
           只保留前 3 个最相关知识库的结果进 reranker
+        - kb_ids 非 None：限定检索范围（与可见集合求交，不越权）；
+          显式空集合返回 []，绝不回退全库（Agent 评测知识范围隔离）
         """
         from app.services import kb as kb_service
 
         accessible = kb_service.list_accessible_kbs(user_id)
         accessible_ids = {k["id"] for k in accessible}
+        if kb_ids is not None:
+            requested = {str(k).strip() for k in kb_ids if str(k).strip()}
+            if not requested:
+                return []
+            accessible_ids = accessible_ids & requested
         if not accessible_ids:
             return []
 

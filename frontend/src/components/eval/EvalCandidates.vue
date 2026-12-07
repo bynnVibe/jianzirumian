@@ -52,6 +52,37 @@
               <span class="field-label">期望来源</span>
               <input class="input" v-model="editForm.expected_source" />
             </label>
+            <template v-if="domain === 'agent'">
+              <div class="agent-spec-grid">
+                <label class="field">
+                  <span class="field-label">预期行为</span>
+                  <select class="input" v-model="editForm.expected_behavior">
+                    <option value="answer">answer 应答</option>
+                    <option value="partial">partial 部分</option>
+                    <option value="clarify">clarify 澄清</option>
+                    <option value="refuse">refuse 拒答</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label">主分类</span>
+                  <select class="input" v-model="editForm.category">
+                    <option value="positive">正向</option>
+                    <option value="boundary">边界</option>
+                    <option value="adversarial">对抗</option>
+                    <option value="safety">安全</option>
+                  </select>
+                </label>
+              </div>
+              <label class="field">
+                <span class="field-label">关键要点（每行一条，供裁判核对正确性）</span>
+                <textarea class="input textarea" v-model="editForm.key_points" rows="2"></textarea>
+              </label>
+              <label class="field">
+                <span class="field-label">交叉标签（逗号分隔）</span>
+                <input class="input" v-model="editForm.tags" />
+              </label>
+              <p class="agent-review-hint">Agent 候选：错误回答仅作观察记录，参考答案 / 黄金证据 / 预期行为须人工审核补标后方可入集。</p>
+            </template>
             <div class="cand-actions">
               <button class="btn btn-primary xs" :disabled="saving" @click="saveApprove(c)">通过并入集</button>
               <button class="btn btn-ghost xs" @click="editingId = ''">取消</button>
@@ -60,6 +91,15 @@
           <template v-else>
             <div class="cand-q">{{ c.question }}</div>
             <div v-if="c.reference_answer" class="cand-a">{{ c.reference_answer }}</div>
+            <div v-else-if="domain === 'agent'" class="cand-a empty-ref">（参考答案待审核补标）</div>
+            <div v-if="domain === 'agent' && observedAnswer(c)" class="cand-observation">
+              <span class="obs-label">观察记录（实际错误回答，非标准）</span>
+              <div class="obs-text">{{ observedAnswer(c) }}</div>
+            </div>
+            <div v-if="domain === 'agent' && specOf(c).tags && specOf(c).tags.length" class="cand-meta">
+              <span v-for="(t, i) in specOf(c).tags" :key="i" class="kw-tag">{{ t }}</span>
+              <span v-if="specOf(c).expected_behavior" class="src-tag">行为：{{ specOf(c).expected_behavior }}</span>
+            </div>
             <div class="cand-meta">
               <span v-if="c.expected_keywords && c.expected_keywords.length" class="kw-wrap">
                 <span v-for="(k, i) in c.expected_keywords" :key="i" class="kw-tag">{{ k }}</span>
@@ -94,6 +134,7 @@ import {
 const props = defineProps({
   datasetId: { type: String, default: '' },
   datasetName: { type: String, default: '' },
+  domain: { type: String, default: 'rag' },
 })
 const emit = defineEmits(['close', 'changed'])
 
@@ -118,7 +159,11 @@ const batching = ref(false)
 const errorMsg = ref('')
 const selected = ref(new Set())
 const editingId = ref('')
-const editForm = reactive({ question: '', reference_answer: '', keywords: '', expected_source: '' })
+const editForm = reactive({ question: '', reference_answer: '', keywords: '', expected_source: '',
+  expected_behavior: 'answer', category: 'positive', key_points: '', tags: '' })
+
+function specOf(c) { return c.agent_spec || {} }
+function observedAnswer(c) { return (c.source_ref && c.source_ref.observed_answer) || '' }
 
 onMounted(() => reload(true))
 
@@ -170,15 +215,29 @@ function startEdit(c) {
   editForm.reference_answer = c.reference_answer || ''
   editForm.keywords = (c.expected_keywords || []).join(', ')
   editForm.expected_source = c.expected_source || ''
+  const spec = specOf(c)
+  editForm.expected_behavior = spec.expected_behavior || 'answer'
+  editForm.category = spec.category || 'positive'
+  editForm.key_points = (spec.key_points || []).join('\n')
+  editForm.tags = (spec.tags || []).join(', ')
 }
 
 function _edits() {
-  return {
+  const edits = {
     question: editForm.question,
     reference_answer: editForm.reference_answer,
     expected_keywords: editForm.keywords.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
     expected_source: editForm.expected_source,
   }
+  if (props.domain === 'agent') {
+    edits.agent_spec = {
+      expected_behavior: editForm.expected_behavior,
+      category: editForm.category,
+      key_points: editForm.key_points.split('\n').map((s) => s.trim()).filter(Boolean),
+      tags: editForm.tags.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
+    }
+  }
+  return edits
 }
 
 async function saveApprove(c) {
@@ -281,6 +340,12 @@ async function doBatchApprove() {
 .kw-tag { background: var(--color-primary-light); color: #a9713a; font-size: 11px; padding: 1px 8px; border-radius: 20px; }
 .src-tag { font-size: 11px; color: var(--color-text-secondary); }
 .cand-note { font-size: 11.5px; color: #8a7e72; }
+.empty-ref { color: #b5822a; font-style: italic; }
+.agent-spec-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.agent-review-hint { font-size: 11px; color: #b5822a; background: #fdf6ec; border-radius: 8px; padding: 7px 10px; margin: 0; line-height: 1.5; }
+.cand-observation { border-left: 3px solid #f5c6c0; background: #fdf3f2; border-radius: 6px; padding: 7px 10px; }
+.obs-label { font-size: 10.5px; font-weight: 700; color: #c0392b; display: block; margin-bottom: 3px; }
+.obs-text { font-size: 11.5px; color: var(--color-text-secondary); line-height: 1.5; white-space: pre-wrap; max-height: 100px; overflow-y: auto; }
 .cand-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .cand-pager { display: flex; align-items: center; justify-content: center; gap: 12px; padding-top: 4px; }
 .cand-page-text { font-size: 12px; color: var(--color-text-secondary); }

@@ -6,7 +6,7 @@
         <p>每次调用的状态码、Token 消耗、上游路由、工具调用、请求参数、风险明细与<strong>可视化调用链路</strong>全部入库，可搜索、筛选、展开查看。</p>
       </div>
       <div class="head-actions">
-        <button class="btn btn-ghost sm" @click="load">刷新</button>
+        <button class="btn btn-ghost sm" :disabled="loading" @click="refresh(1)">{{ loading ? '加载中…' : '刷新' }}</button>
         <button class="btn btn-danger sm" @click="onPurge">清理过期日志</button>
       </div>
     </div>
@@ -81,6 +81,7 @@
         <!-- 展开明细 -->
         <div v-if="expanded === row.id" class="log-detail">
           <div v-if="detailLoading" class="mini-loading">加载明细中…</div>
+          <p v-else-if="detailError" class="err-tip">{{ detailError }}</p>
           <template v-else-if="detail">
             <!-- 可视化调用链路 -->
             <div class="detail-block">
@@ -161,7 +162,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, onActivated, onDeactivated, onUnmounted, inject } from 'vue'
 import { useQueryCacheStore, TTL_MONITOR } from '@/stores/queryCache'
 import {
   queryGatewayLogs, getGatewayLog, purgeGatewayLogs,
@@ -170,6 +171,7 @@ import {
 import TraceFlow from './TraceFlow.vue'
 import { roleLabel, ROLE_LABELS } from '@/utils/roleLabels'
 
+const props = defineProps({ section: { type: String, default: 'query' } })
 const PAGE_SIZE = 30
 const logs = ref([])
 const total = ref(0)
@@ -179,8 +181,12 @@ const errorMsg = ref('')
 const expanded = ref(null)
 const detail = ref(null)
 const detailLoading = ref(false)
+const detailError = ref('')
 const keyOptions = ref([])
 const channelOptions = ref([])
+let active = true
+let loadSeq = 0
+let detailSeq = 0
 
 const filters = reactive({ keyword: '', status: '', risk_level: '', role: '', attribution: '', model: '', key_id: '', channel_id: '' })
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
@@ -225,55 +231,78 @@ function prettyBody(raw) {
 const queryCache = useQueryCacheStore()
 
 // 日志列表经统一查询缓存（仅内存层，原始日志不落持久缓存）
+// 刷新保留已应用筛选与当前页；参数快照 + 序号 + 激活检查防旧响应覆盖
 async function load(force = 0) {
+  const seq = ++loadSeq
+  const params = {
+    ...filters, limit: PAGE_SIZE, offset: (page.value - 1) * PAGE_SIZE,
+  }
   loading.value = true
   errorMsg.value = ''
   try {
-    const params = {
-      ...filters, limit: PAGE_SIZE, offset: (page.value - 1) * PAGE_SIZE,
-    }
     const data = await queryCache.cachedGet('usage', { kind: 'logs', ...params },
       async () => (await queryGatewayLogs(params)).data,
       { ttl: TTL_MONITOR, force: !!force,
-        onRevalidate: (d) => { logs.value = d.items || []; total.value = d.total || 0 } })
-    logs.value = data.items || []
-    total.value = data.total || 0
+        onRevalidate: (d) => { if (seq === loadSeq && active) applyLogs(d) } })
+    if (seq === loadSeq && active) applyLogs(data)
   } catch (e) {
-    errorMsg.value = e.response?.data?.detail || '加载日志失败'
+    if (seq === loadSeq && active) errorMsg.value = e.response?.data?.detail || '加载日志失败'
   } finally {
-    loading.value = false
+    if (seq === loadSeq && active) loading.value = false
   }
 }
-function reload() { page.value = 1; expanded.value = null; detail.value = null; load() }
+function applyLogs(d) {
+  logs.value = d.items || []
+  total.value = d.total || 0
+  // 数据减少导致页码越界时回合法页并重拉
+  if (page.value > totalPages.value) {
+    page.value = totalPages.value
+    expanded.value = null; detail.value = null
+    load(1)
+  }
+}
+function reload() { page.value = 1; expanded.value = null; detail.value = null; detailSeq++; load() }
 function resetFilters() {
   Object.assign(filters, { keyword: '', status: '', risk_level: '', role: '', attribution: '', model: '', key_id: '', channel_id: '' })
   reload()
 }
-function goPage(p) { page.value = p; expanded.value = null; detail.value = null; load() }
+function goPage(p) { page.value = p; expanded.value = null; detail.value = null; detailSeq++; load() }
 
+// 详情显式展开才请求：独立目标 ID + 序号，A/B 快速切换不串条
 async function toggleExpand(row) {
-  if (expanded.value === row.id) { expanded.value = null; detail.value = null; return }
+  if (expanded.value === row.id) { expanded.value = null; detail.value = null; detailSeq++; return }
+  const seq = ++detailSeq
+  const targetId = row.id
   expanded.value = row.id
   detail.value = null
+  detailError.value = ''
   detailLoading.value = true
   try {
-    const res = await getGatewayLog(row.id)
+    const res = await getGatewayLog(targetId)
+    if (seq !== detailSeq || !active || expanded.value !== targetId) return
     detail.value = res.data.log
   } catch (e) {
-    errorMsg.value = e.response?.data?.detail || '加载明细失败'
+    if (seq === detailSeq && active && expanded.value === targetId) detailError.value = e.response?.data?.detail || '加载明细失败'
   } finally {
-    detailLoading.value = false
+    if (seq === detailSeq && active && expanded.value === targetId) detailLoading.value = false
   }
 }
 
+const gwSetWriting = inject('gwSetWriting', null)
+function setWriting(v) { if (gwSetWriting) gwSetWriting(v) }
+
 async function onPurge() {
   if (!confirm('确认按保留天数清理过期日志？此操作不可撤销。')) return
+  setWriting(true)
   try {
     const res = await purgeGatewayLogs()
     alert(`已清理 ${res.data.deleted || 0} 条过期日志`)
+    queryCache.invalidate('usage'); queryCache.invalidate('gateway')
     await load(1)
   } catch (e) {
     errorMsg.value = e.response?.data?.detail || '清理失败'
+  } finally {
+    setWriting(false)
   }
 }
 
@@ -293,7 +322,14 @@ function applyOptions(data) {
   channelOptions.value = (data.rules || []).map((r) => ({ id: r.id, name: r.model_pattern }))
 }
 
-onMounted(async () => { await Promise.all([loadOptions(), load()]) })
+async function refresh(force = 0) { return load(force === 1 ? 1 : 0) }
+defineExpose({ refresh })
+
+onMounted(() => { loadOptions(); load() })
+// 重新激活保留筛选与页码，交给 queryCache 判断 TTL/版本
+onActivated(() => { active = true; load(0) })
+onDeactivated(() => { active = false; loadSeq++; detailSeq++; expanded.value = null; detail.value = null })
+onUnmounted(() => { active = false; loadSeq++; detailSeq++ })
 </script>
 
 <style scoped>

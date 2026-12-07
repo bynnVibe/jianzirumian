@@ -1,23 +1,27 @@
 """
-见字如面 - Agent 评测框架（AgentEvals 轨迹匹配 + DeepEval Agent 六指标）
+见字如面 - Agent 评测框架（企业知识问答融合，schema_version=2）
 
 双模式：
-- 离线：kind=agent 评测集逐用例真实运行 Agent（run_chat_agent react 模式，独立
-  agent_eval trace），消费 SSE 至结束后对轨迹评分，写 agent_eval_runs/results；
-- 在线：游标后已结束的 chat trace 按采样率抽样，跑无参考指标集，写 agent_online_evals，
-  聚合回流可观测性质量指标与告警规则。
+- 离线：kind=agent 评测集逐用例真实运行 Agent（eval_policy 隔离：禁联网/禁写工具/
+  知识范围限定），消费 SSE 至结束后对轨迹评分，写 agent_eval_runs/results；
+  v2 运行冻结配置快照、计账预算、支持取消/心跳/启动中断恢复，动态指标 + 证据 + 门禁；
+- 在线：终态 chat trace 按 ended_at 扫描 + work 表去重抽样，跑无参考指标集，
+  写 agent_online_evals，聚合回流可观测性质量指标与告警规则。
 
 框架映射（自研实现，零新增重依赖）：
-- AgentEvals：trajectory match 四模式 strict/unordered/subset/superset（默认工具名
-  匹配，可选 args 规范化匹配）+ trajectory LLM-as-judge（无参考整体评分）；
-- DeepEval Agent 三层：执行层 TaskCompletion/StepEfficiency（轨迹级）、动作层
-  ToolCorrectness/ArgumentCorrectness（组件级）、推理层 PlanQuality/PlanAdherence
-  （仅 trace 含 name='plan' 的 llm span 时评估，否则按 DeepEval 默认 1）。
+- AgentEvals：trajectory match 四模式（v2 均消费匹配实例）+ trajectory LLM-as-judge；
+- DeepEval Agent 三层：执行层/动作层/推理层六指标；无 plan 不再默认满分（NA/缺测语义
+  由 agent_eval_metrics 统一裁决）；
+- 企业知识问答核心组合：正确性/要点覆盖/证据忠实度/无依据主张率/引用有效性/答复边界/
+  安全合规（见 agent_eval_metrics.REGISTRY）。
 
 设计要点：LLM 裁判单点失败/超时降级 None（不计均值）不中断 run；离线并发 1 串行
-防 LLM 风暴；原始文本落库不改写，API 返回前经 redact_log_text 脱敏。
+防 LLM 风暴；被测调用与裁判分开计账并计入任务预算；原始文本落库不改写，API 返回前
+经 redact_log_text 脱敏。运行状态：running/completed/failed/canceled/interrupted。
 """
 import asyncio
+import contextvars
+import hashlib
 import json
 import logging
 import random
@@ -35,11 +39,17 @@ logger = logging.getLogger("jianziruyang.agent_eval")
 
 _PERIODIC_TASK: Optional[asyncio.Task] = None
 _BG_TASKS: set = set()
-_CURSOR_KEY = "agent_online_eval_cursor"
+_RUN_TASKS: dict = {}  # run_id → 后台任务（取消时停止派发并取消可取消任务）
+_CURSOR_KEY = "agent_online_eval_cursor"  # legacy：v2 改用 work 表去重，不再游标推进
 
 METRIC_TIMEOUT = 30
 MATCH_MODES = ("strict", "unordered", "subset", "superset")
 AVAILABLE_TOOLS = ["search_knowledge", "web_search"]
+RUN_ACTIVE_STATES = ("queued", "running")
+RUN_TERMINAL_STATES = ("completed", "finished", "failed", "canceled", "interrupted")
+_NULL_SCORES = {k: None for k in ("task_completion", "tool_correctness",
+                                  "argument_correctness", "step_efficiency",
+                                  "plan_quality", "plan_adherence", "trajectory_judge")}
 
 
 def _now() -> str:
@@ -56,6 +66,78 @@ def _loads(raw, default):
     except (json.JSONDecodeError, TypeError):
         return default
     return value if isinstance(value, type(default)) else default
+
+
+def _json_slim(payload, limit: int = 8000) -> str:
+    """结构化裁剪 JSON（绝不截坏字符串）：先压缩工具 output，再逐项丢弃。"""
+    body = json.dumps(payload, ensure_ascii=False)
+    if len(body) <= limit:
+        return body
+    if isinstance(payload, list):
+        slim = [{**t, "output": (t.get("output") or "")[:300]} if isinstance(t, dict) else t
+                for t in payload]
+        body = json.dumps(slim, ensure_ascii=False)
+        if len(body) <= limit:
+            return body
+        while slim and len(body) > limit:
+            slim.pop()
+            body = json.dumps(slim, ensure_ascii=False)
+        return body
+    if isinstance(payload, dict):
+        slim = {k: (v[:2000] if isinstance(v, str) else v) for k, v in payload.items()}
+        body = json.dumps(slim, ensure_ascii=False)
+        if len(body) <= limit:
+            return body
+    return json.dumps({"note": "内容超限，结构化裁剪后仍过大", "truncated": True},
+                      ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# 任务预算：被测调用/裁判分开计账，全部计入预算；不足停止新调用（保留已完成结果）
+# ---------------------------------------------------------------------------
+class BudgetExceeded(Exception):
+    """预算耗尽（停止派发新调用；已完成结果保留，未完成项不得算通过）。"""
+
+
+class _Budget:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg or {}
+        self.agent_calls = 0
+        self.judge_calls = 0
+        self.exhausted = False
+        self.started = time.monotonic()
+
+    def _check(self):
+        max_agent = int(self.cfg.get("max_agent_calls") or 0)
+        max_judge = int(self.cfg.get("max_judge_calls") or 0)
+        max_minutes = float(self.cfg.get("max_minutes") or 0)
+        reason = ""
+        if max_agent and self.agent_calls > max_agent:
+            reason = f"被测调用超出预算（{self.agent_calls}/{max_agent}）"
+        elif max_judge and self.judge_calls > max_judge:
+            reason = f"裁判调用超出预算（{self.judge_calls}/{max_judge}）"
+        elif max_minutes and (time.monotonic() - self.started) > max_minutes * 60:
+            reason = f"任务期限超出预算（{max_minutes} 分钟）"
+        if reason:
+            self.exhausted = True
+            raise BudgetExceeded(reason)
+
+    def charge_agent(self):
+        self.agent_calls += 1
+        self._check()
+
+    def charge_judge(self):
+        self.judge_calls += 1
+        self._check()
+
+    def used(self) -> dict:
+        return {"agent_calls": self.agent_calls, "judge_calls": self.judge_calls,
+                "elapsed_seconds": int(time.monotonic() - self.started),
+                "exhausted": self.exhausted}
+
+
+_BUDGET_CTX: contextvars.ContextVar[Optional[_Budget]] = contextvars.ContextVar(
+    "agent_eval_budget", default=None)
 
 
 # ---------------------------------------------------------------------------
@@ -146,6 +228,9 @@ def trajectory_match(actual: List[dict], expected, mode: str = "superset",
 # DeepEval 映射：LLM 裁判（assistant 角色，超时/失败降级 None）
 # ---------------------------------------------------------------------------
 async def _judge_json(messages: List[dict]) -> dict:
+    budget = _BUDGET_CTX.get()
+    if budget is not None:
+        budget.charge_judge()  # 裁判调用计账（超预算抛 BudgetExceeded 停止新调用）
     llm = LLMFactory.create_for_role("assistant")
     collected: List[str] = []
 
@@ -307,9 +392,10 @@ async def _m_trajectory_judge(question: str, answer: str, tools: List[dict]) -> 
 
 async def _m_plan(question: str, tools: List[dict], answer: str,
                   has_plan: bool, plan_text: str) -> tuple:
-    """推理层：PlanQuality/PlanAdherence。无 plan span → 默认 1（DeepEval 惯例）。"""
+    """推理层：PlanQuality/PlanAdherence。无 plan span → None（不再默认满分；
+    适用性/NA 裁决由 agent_eval_metrics.process_rows_from_scores 按用例规格统一处理）。"""
     if not has_plan:
-        return 1.0, 1.0, {"basis": "no_plan_default"}
+        return None, None, {"basis": "no_plan_na"}
     detail = {}
     pq = pa = None
     try:
@@ -386,9 +472,26 @@ async def score_trace(question: str, answer: str, tools: List[dict],
 # ---------------------------------------------------------------------------
 # 离线：kind=agent 评测集真实运行 Agent → 轨迹评分
 # ---------------------------------------------------------------------------
+def _default_budget(case_count: int) -> dict:
+    """任务预算兜底（API 向导应显式确认预算；此处仅防失控）。"""
+    return {"max_agent_calls": max(2, case_count * 2),
+            "max_judge_calls": max(16, case_count * 16),
+            "max_minutes": 120}
+
+
 def start_agent_run(dataset_id: str, user: dict, match_mode: str = "superset",
-                    args_match: bool = False) -> str:
-    """发起 Agent 离线评测（后台逐用例真实运行，立即返回 run_id）。"""
+                    args_match: bool = False, dataset_version_id: str = "",
+                    profile_version_id: str = "", budget: Optional[dict] = None,
+                    base_run_id: str = "", mode: str = "react",
+                    case_ids: Optional[List[str]] = None) -> str:
+    """发起 Agent 离线评测（v2：冻结快照/预算/取消/恢复；立即返回 run_id）。
+
+    dataset_version_id 指定时使用发布版本的不可变用例快照；缺省读当前草稿用例
+    （历史轨迹集兼容运行，预检查只告警不阻断）。case_ids 用于显式重试未完成例。
+    """
+    from app.services import agent_eval_metrics as aem
+    from app.services import agent_eval_store as store
+    from app.services import prompt_store
     from app.services.evaluation import ConcurrentRunError
     dataset = db.query_one("SELECT * FROM eval_datasets WHERE id = ?", (dataset_id,))
     if not dataset:
@@ -397,72 +500,154 @@ def start_agent_run(dataset_id: str, user: dict, match_mode: str = "superset",
         raise ValueError("该评测集不是 Agent 类型（kind=agent）")
     if match_mode not in MATCH_MODES:
         raise ValueError(f"无效匹配模式（{'/'.join(MATCH_MODES)}）")
-    cases = db.query(
-        "SELECT * FROM eval_cases WHERE dataset_id = ? ORDER BY created_at, rowid",
-        (dataset_id,))
+    if mode not in ("react", "plan_execute"):
+        raise ValueError("无效运行模式（react/plan_execute）")
+    if dataset_version_id:
+        version = store.get_dataset_version(dataset_version_id)
+        if not version or version.get("dataset_id") != dataset_id:
+            raise ValueError("数据集发布版本不存在或不属于该评测集")
+        cases = [dict(c) for c in (version.get("cases") or [])]
+    else:
+        cases = [dict(c) for c in db.query(
+            "SELECT * FROM eval_cases WHERE dataset_id = ? ORDER BY created_at, rowid",
+            (dataset_id,))]
+    if case_ids is not None:
+        wanted = set(case_ids)
+        cases = [c for c in cases if c.get("id") in wanted]
     if not cases:
         raise ValueError("评测集内没有用例，无法发起评测")
-    if db.query_one("SELECT id FROM agent_eval_runs WHERE dataset_id = ? AND status = 'running'",
-                    (dataset_id,)):
+    if db.query_one(
+            "SELECT id FROM agent_eval_runs WHERE dataset_id = ?"
+            " AND status IN ('queued','running')", (dataset_id,)):
         raise ConcurrentRunError("该评测集已有正在执行的 Agent 评测，请等待完成")
+    if profile_version_id:
+        pv = store.get_profile_version(profile_version_id)
+        if not pv:
+            raise ValueError("评估器组合发布版本不存在")
+        profile_config = pv.get("config") or {}
+    else:
+        profile_config = dict(aem.DEFAULT_PROFILE)
+    budget_cfg = {**_default_budget(len(cases)), **(budget or {})}
+    # 预检查：草稿兼容运行只记录告警（发布版本已在发布时校验）
+    warnings: List[str] = []
+    if not dataset_version_id:
+        for c in cases:
+            warnings.extend(store.publish_readiness(c))
+    prompt_body = prompt_store.get_active_body()
+    snapshot = {
+        "schema_version": 2, "dataset_id": dataset_id,
+        "dataset_version_id": dataset_version_id,
+        "profile_version_id": profile_version_id,
+        "profile_config": profile_config,
+        "match_mode": match_mode, "args_match": args_match, "mode": mode,
+        "case_count": len(cases), "case_ids": [c["id"] for c in cases],
+        "cases_hash": hashlib.sha256(json.dumps(
+            cases, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest(),
+        "prompt_hash": hashlib.sha256(prompt_body.encode()).hexdigest(),
+        "prompt_body": prompt_body,
+        "judge_role": "assistant",
+        "kb_scope": sorted({k for c in cases
+                            for k in (_loads(c.get("agent_spec"), {}).get("kb_ids") or [])}),
+        "budget": budget_cfg,
+        "preflight_warnings": warnings[:50],
+        "base_run_id": base_run_id,
+        "created_at": _now(),
+    }
     run_id = _new_id()
     user_id = (user or {}).get("id") or (user or {}).get("username") or ""
     db.execute(
-        "INSERT INTO agent_eval_runs (id, dataset_id, status, summary, created_by, started_at)"
-        " VALUES (?,?,?,?,?,?)", (run_id, dataset_id, "running", "{}", user_id, _now()))
-    task = asyncio.create_task(_run_all(run_id, cases, user_id, match_mode, args_match))
+        "INSERT INTO agent_eval_runs (id, dataset_id, status, summary, created_by, started_at,"
+        " schema_version, snapshot, dataset_version_id, profile_version_id, budget, base_run_id)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (run_id, dataset_id, "running", "{}", user_id, _now(), 2,
+         _json_slim(snapshot, 60000), dataset_version_id, profile_version_id,
+         json.dumps(budget_cfg, ensure_ascii=False), base_run_id))
+    from app.core.llm import FINAL_ANSWER_RULES
+    cfg = {"match_mode": match_mode, "args_match": args_match, "mode": mode,
+           "profile_config": profile_config,
+           "system_prompt": [{"role": "system",
+                              "content": prompt_body + FINAL_ANSWER_RULES}],
+           "budget": _Budget(budget_cfg)}
+    task = asyncio.create_task(_run_all(run_id, cases, user_id, cfg))
     _BG_TASKS.add(task)
     task.add_done_callback(_BG_TASKS.discard)
-    logger.info("[Agent评测] 发起离线 run=%s dataset=%s cases=%d mode=%s",
-                run_id, dataset_id, len(cases), match_mode)
+    _RUN_TASKS[run_id] = task
+    logger.info("[Agent评测] 发起离线 run=%s dataset=%s cases=%d mode=%s version=%s",
+                run_id, dataset_id, len(cases), match_mode, dataset_version_id or "(草稿)")
     return run_id
 
 
 def _insert_result(run_id: str, case: dict, r: dict) -> None:
+    """落库 v2 结果 + 动态指标 + 结构化证据（JSON 绝不硬截断）。"""
+    from app.services import agent_eval_store as store
+    result_id = _new_id()
     db.execute(
         "INSERT INTO agent_eval_results (id, run_id, case_id, question, trace_id, answer,"
         " tools_called, expected_tools, match_mode, trajectory_match, task_completion,"
         " tool_correctness, argument_correctness, step_efficiency, plan_quality,"
-        " plan_adherence, trajectory_judge, metric_details, latency_ms, status, error)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (_new_id(), run_id, case["id"], r.get("question") or "", r.get("trace_id") or "",
+        " plan_adherence, trajectory_judge, metric_details, latency_ms, status, error,"
+        " schema_version, exec_status, spec_json, trajectory_match_v2)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (result_id, run_id, case["id"], r.get("question") or "", r.get("trace_id") or "",
          (r.get("answer") or "")[:4000],
-         json.dumps(r.get("tools_called") or [], ensure_ascii=False)[:8000],
+         _json_slim(r.get("tools_called") or [], 8000),
          json.dumps(r.get("expected_tools") or [], ensure_ascii=False),
          r.get("match_mode") or "superset", int(r.get("trajectory_match") or 0),
          r.get("task_completion"), r.get("tool_correctness"),
          r.get("argument_correctness"), r.get("step_efficiency"),
          r.get("plan_quality"), r.get("plan_adherence"), r.get("trajectory_judge"),
-         json.dumps(r.get("metric_details") or {}, ensure_ascii=False)[:8000],
+         _json_slim(r.get("metric_details") or {}, 8000),
          int(r.get("latency_ms") or 0), r.get("status") or "ok",
-         (r.get("error") or "")[:500]))
+         (r.get("error") or "")[:500],
+         int(r.get("schema_version") or 1), r.get("exec_status") or "",
+         _json_slim(r.get("spec") or {}, 8000), r.get("trajectory_match_v2")))
+    if r.get("metric_rows"):
+        store.save_metric_results("agent_result", result_id, r["metric_rows"])
+    if r.get("evidence_payload"):
+        store.save_evidence("agent_result", result_id, "run_evidence", r["evidence_payload"])
+    r["result_id"] = result_id
 
 
-async def _run_case(case: dict, user_id: str, match_mode: str, args_match: bool) -> dict:
-    """单用例：真实运行 Agent（独立 trace）→ 轨迹评分；异常/超时降级 error。"""
+async def _run_case_v2(case: dict, user_id: str, cfg: dict) -> dict:
+    """单用例 v2：eval_policy 隔离真实运行 → 六指标 + 核心组合动态指标 + 门禁。
+
+    一次真实运行的答案/证据供多评估器复用；异常/超时降级 error（缺测不算通过）。
+    """
     from app.core import observability as obs
-    from app.core.llm import FINAL_ANSWER_RULES
-    from app.services import chat_agent, prompt_store
+    from app.services import agent_eval_metrics as aem
+    from app.services import agent_eval_store as store
+    from app.services import chat_agent
 
+    budget = cfg["budget"]
+    spec = _loads(case.get("agent_spec"), {})
     question = case["question"]
     expected = _loads(case.get("expected_tools"), [])
-    base = {"question": question, "expected_tools": expected, "match_mode": match_mode,
-            "trace_id": "", "answer": "", "tools_called": [], "latency_ms": 0}
+    match_mode = cfg["match_mode"]
+    base = {"case_id": case["id"], "question": question, "expected_tools": expected,
+            "match_mode": match_mode, "trace_id": "", "answer": "", "tools_called": [],
+            "latency_ms": 0, "schema_version": 2, "spec": spec}
     started = time.monotonic()
+    try:
+        budget.charge_agent()
+    except BudgetExceeded as e:
+        return {**base, "status": "skipped", "exec_status": "budget_exceeded",
+                "error": str(e)[:500], **_NULL_SCORES,
+                "trajectory_match": None, "trajectory_match_v2": None,
+                "metric_rows": [], "gate": None, "metric_details": {}}
     trace_id = ""
     try:
         trace_id = obs.start_trace("agent_eval", user_id, question)
         base["trace_id"] = trace_id
         result: dict = {}
-        system_prompt = [{"role": "system",
-                          "content": prompt_store.get_active_body() + FINAL_ANSWER_RULES}]
+        eval_policy = {"kb_ids": spec.get("kb_ids") or None}
 
         async def _consume():
             async for _ev in chat_agent.run_chat_agent(
-                    mode="react", query=question, user_id=user_id, rule_id="",
-                    session_id="", use_knowledge=True, use_search=True,
-                    skip_search_prompt=False, history_ctx=[],
-                    system_prompt=system_prompt, result=result):
+                    mode=cfg["mode"], query=question, user_id=user_id, rule_id="",
+                    session_id="", use_knowledge=True, use_search=False,
+                    skip_search_prompt=True, history_ctx=spec.get("history") or [],
+                    system_prompt=cfg["system_prompt"], result=result,
+                    eval_policy=eval_policy):
                 pass
 
         timeout = max(10, int(getattr(settings, "AGENT_EVAL_CASE_TIMEOUT", 180)))
@@ -471,14 +656,39 @@ async def _run_case(case: dict, user_id: str, match_mode: str, args_match: bool)
         obs.end_trace(status="ok" if status != "error" else "error",
                       error=result.get("error") or "")
         answer = result.get("answer") or ""
+        evidence = result.get("eval_evidence") or {}
         traj = trace_trajectory(trace_id)
         scores = await score_trace(
             question, answer, traj["tools"], traj["has_plan"], traj["plan_text"],
-            expected, args_match, match_mode)
+            expected, cfg["args_match"], match_mode)
+        run_result = {
+            "answer": answer, "status": status, "hitl": result.get("hitl"),
+            "sources": result.get("sources") or evidence.get("sources") or [],
+            "search_results": result.get("search_results") or [],
+            "eval_evidence": evidence,
+            "policy_violations": result.get("policy_violations") or [],
+        }
+        reference = case.get("reference_answer") or case.get("expected_outcome") or ""
+        metric_rows = await aem.evaluate_case_v2(
+            spec, question, reference, run_result, traj, scores,
+            cfg["profile_config"], _judge_json)
+        match_row = next((m for m in metric_rows if m["metric"] == "trajectory_match"), None)
+        mv2 = (None if not match_row or match_row.get("score") is None
+               else int(match_row["score"]))
+        gate = store.gate_summary(metric_rows)
+        payload = {"answer": answer, "status": status,
+                   "answer_context": evidence.get("answer_context") or "",
+                   "retrieved": evidence.get("retrieved") or [],
+                   "sources": run_result["sources"], "tools": traj["tools"],
+                   "has_plan": traj["has_plan"], "hitl": result.get("hitl"),
+                   "policy_violations": run_result["policy_violations"]}
         return {**base, "answer": answer, "tools_called": traj["tools"],
                 "latency_ms": int((time.monotonic() - started) * 1000),
                 "status": "error" if status == "error" else "ok",
-                "error": (result.get("error") or "")[:500], **scores}
+                "exec_status": "error" if status == "error" else "ok",
+                "error": (result.get("error") or "")[:500],
+                **scores, "trajectory_match_v2": mv2,
+                "metric_rows": metric_rows, "gate": gate, "evidence_payload": payload}
     except Exception as e:
         if trace_id:
             try:
@@ -487,27 +697,49 @@ async def _run_case(case: dict, user_id: str, match_mode: str, args_match: bool)
                 pass
         logger.warning("[Agent评测] 用例执行失败 case=%s: %s", case.get("id"), e)
         return {**base, "latency_ms": int((time.monotonic() - started) * 1000),
-                "status": "error", "error": str(e)[:500],
-                "task_completion": None, "tool_correctness": None,
-                "argument_correctness": None, "step_efficiency": None,
-                "plan_quality": None, "plan_adherence": None,
-                "trajectory_judge": None, "trajectory_match": 0,
+                "status": "error", "exec_status": "error", "error": str(e)[:500],
+                **_NULL_SCORES, "trajectory_match": None, "trajectory_match_v2": None,
+                "metric_rows": [], "gate": None,
                 "metric_details": {"error": str(e)[:200]}}
 
 
-def _compute_summary(results: List[dict]) -> dict:
+def _compute_summary(results: List[dict], planned: Optional[int] = None) -> dict:
+    """汇总：legacy 均分口径保留 + 计划/未完成/门禁/指标状态分布（缺测不算通过）。"""
     ok = [r for r in results if r.get("status") == "ok"]
+    err = [r for r in results if r.get("status") == "error"]
+    skipped = [r for r in results if r.get("status") == "skipped"]
     n = len(ok)
 
     def _avg(key):
         vals = [r[key] for r in ok if r.get(key) is not None]
         return round(sum(vals) / len(vals), 4) if vals else None
 
-    matched = [r for r in ok if r.get("trajectory_match") is not None]
+    def _match_val(r):
+        v = r.get("trajectory_match_v2")
+        return v if v is not None else r.get("trajectory_match")
+
+    matched = [r for r in ok if _match_val(r) is not None]
+    total_planned = planned if planned is not None else len(results)
+    unfinished = max(0, total_planned - n - len(err))
+    verdicts = [(r.get("gate") or {}).get("verdict") for r in results
+                if (r.get("gate") or {}).get("verdict")]
+    if "FAIL" in verdicts:
+        verdict = "FAIL"
+    elif unfinished or not verdicts or "INCONCLUSIVE" in verdicts:
+        verdict = "INCONCLUSIVE"
+    else:
+        verdict = "PASS"
+    states: dict = {}
+    for r in results:
+        for m in r.get("metric_rows") or []:
+            states[m["state"]] = states.get(m["state"], 0) + 1
     return {
         "total": len(results),
+        "planned": total_planned,
         "ok": n,
-        "error": len(results) - n,
+        "error": len(err),
+        "skipped": len(skipped),
+        "unfinished": unfinished,
         "avg_task_completion": _avg("task_completion"),
         "avg_tool_correctness": _avg("tool_correctness"),
         "avg_argument_correctness": _avg("argument_correctness"),
@@ -515,36 +747,129 @@ def _compute_summary(results: List[dict]) -> dict:
         "avg_plan_quality": _avg("plan_quality"),
         "avg_plan_adherence": _avg("plan_adherence"),
         "avg_trajectory_judge": _avg("trajectory_judge"),
-        "match_pass_rate": (round(sum(r["trajectory_match"] for r in matched) / len(matched), 4)
+        "match_pass_rate": (round(sum(_match_val(r) for r in matched) / len(matched), 4)
                             if matched else None),
+        "gate": {"verdict": verdict, "pass": verdicts.count("PASS"),
+                 "fail": verdicts.count("FAIL"),
+                 "inconclusive": verdicts.count("INCONCLUSIVE"),
+                 "unfinished": unfinished},
+        "metric_states": states,
     }
 
 
-async def _run_all(run_id: str, cases: List[dict], user_id: str,
-                   match_mode: str, args_match: bool) -> None:
-    """串行逐用例执行（并发 1 防 LLM 风暴），结束写 summary + 触发 BadCase 收集。"""
-    results = []
+def _finalize_run(run_id: str, status: str, results: List[dict], planned: int,
+                  budget: Optional[_Budget], note: str = "") -> None:
+    summary = _compute_summary(results, planned)
+    if note:
+        summary["note"] = note
+    if budget is not None:
+        summary["budget_used"] = budget.used()
+    db.execute(
+        "UPDATE agent_eval_runs SET status = ?, finished_at = ?, summary = ? WHERE id = ?",
+        (status, _now(), json.dumps(summary, ensure_ascii=False), run_id))
+
+
+async def _run_all(run_id: str, cases: List[dict], user_id: str, cfg: dict) -> None:
+    """串行逐用例（并发 1 防 LLM 风暴）；取消/预算停止派发，未完成例不算通过。"""
+    budget = cfg["budget"]
+    token = _BUDGET_CTX.set(budget)
+    results: List[dict] = []
+    status, note = "completed", ""
     try:
         for case in cases:
-            r = await _run_case(case, user_id, match_mode, args_match)
+            flag = db.query_one(
+                "SELECT cancel_requested FROM agent_eval_runs WHERE id = ?", (run_id,))
+            if flag and flag["cancel_requested"]:
+                status, note = "canceled", "用户取消：停止派发新用例（已发出调用不可撤销）"
+                break
+            if budget.exhausted:
+                note = "预算耗尽：停止新调用，保留已完成结果，未完成用例不计通过"
+                break
+            db.execute("UPDATE agent_eval_runs SET heartbeat_at = ? WHERE id = ?",
+                       (_now(), run_id))
+            r = await _run_case_v2(case, user_id, cfg)
             _insert_result(run_id, case, r)
             results.append(r)
-        summary = _compute_summary(results)
-        db.execute(
-            "UPDATE agent_eval_runs SET status = 'finished', finished_at = ?, summary = ?"
-            " WHERE id = ?", (_now(), json.dumps(summary, ensure_ascii=False), run_id))
-        logger.info("[Agent评测] run 完成 %s | %s", run_id, summary)
-        try:
-            from app.services import badcase
-            badcase.collect_round()
-        except Exception as e:
-            logger.warning("[Agent评测] BadCase 增量收集失败（不阻断）: %s", e)
+        done = {r.get("case_id") for r in results}
+        for case in cases:
+            if case["id"] in done:
+                continue
+            reason = "canceled" if status == "canceled" else "budget_exceeded"
+            r = {"case_id": case["id"], "question": case.get("question") or "",
+                 "expected_tools": _loads(case.get("expected_tools"), []),
+                 "match_mode": cfg["match_mode"], "trace_id": "", "answer": "",
+                 "tools_called": [], "latency_ms": 0, "status": "skipped",
+                 "exec_status": reason, "error": "", **_NULL_SCORES,
+                 "trajectory_match": None, "trajectory_match_v2": None,
+                 "metric_rows": [], "gate": None, "metric_details": {}}
+            _insert_result(run_id, case, r)
+            results.append(r)
+        _finalize_run(run_id, status, results, len(cases), budget, note)
+        logger.info("[Agent评测] run 结束 %s status=%s | %s", run_id, status,
+                    _compute_summary(results, len(cases)))
+        if status == "completed":
+            try:
+                from app.services import badcase
+                badcase.collect_round()
+                badcase.repro_check(run_id)
+            except Exception as e:
+                logger.warning("[Agent评测] BadCase 增量收集/修复验证失败（不阻断）: %s", e)
+    except asyncio.CancelledError:
+        _finalize_run(run_id, "canceled", results, len(cases), budget, "任务被取消")
+        raise
     except Exception as e:
         logger.error("[Agent评测] run 整体失败 %s: %s", run_id, e)
-        db.execute(
-            "UPDATE agent_eval_runs SET status = 'failed', finished_at = ?, summary = ?"
-            " WHERE id = ?",
-            (_now(), json.dumps({"error": str(e)[:500]}, ensure_ascii=False), run_id))
+        _finalize_run(run_id, "failed", results, len(cases), budget, str(e)[:500])
+    finally:
+        _BUDGET_CTX.reset(token)
+        _RUN_TASKS.pop(run_id, None)
+
+
+def cancel_run(run_id: str) -> dict:
+    """请求取消：停止派发并取消可取消任务；已发出的供应商调用不可撤销。"""
+    run = db.query_one("SELECT * FROM agent_eval_runs WHERE id = ?", (run_id,))
+    if not run:
+        raise ValueError("运行不存在")
+    if run["status"] in RUN_TERMINAL_STATES:
+        return {"id": run_id, "status": run["status"], "already_terminal": True}
+    db.execute("UPDATE agent_eval_runs SET cancel_requested = 1 WHERE id = ?", (run_id,))
+    task = _RUN_TASKS.get(run_id)
+    if task and not task.done():
+        task.cancel()
+    return {"id": run_id, "status": "cancel_requested"}
+
+
+def recover_interrupted_runs() -> int:
+    """启动时把残留 queued/running 标记 interrupted（不自动重跑付费调用）。"""
+    rows = db.query("SELECT id FROM agent_eval_runs WHERE status IN ('queued','running')")
+    for r in rows:
+        db.execute("UPDATE agent_eval_runs SET status = 'interrupted', finished_at = ?"
+                   " WHERE id = ?", (_now(), r["id"]))
+    if rows:
+        logger.info("[Agent评测] 启动恢复：%d 个残留运行标记 interrupted", len(rows))
+    return len(rows)
+
+
+def retry_run(run_id: str, user: dict) -> str:
+    """显式重试：仅处理未完成用例，新运行关联 base_run_id，不覆盖原结果。"""
+    base = db.query_one("SELECT * FROM agent_eval_runs WHERE id = ?", (run_id,))
+    if not base:
+        raise ValueError("运行不存在")
+    snap = _loads(base.get("snapshot"), {})
+    done_ok = {r["case_id"] for r in db.query(
+        "SELECT case_id FROM agent_eval_results WHERE run_id = ? AND status = 'ok'",
+        (run_id,))}
+    case_ids = [cid for cid in snap.get("case_ids") or [] if cid not in done_ok]
+    if not case_ids:
+        raise ValueError("该运行没有未完成用例，无需重试")
+    return start_agent_run(
+        base["dataset_id"], user,
+        match_mode=snap.get("match_mode") or "superset",
+        args_match=bool(snap.get("args_match")),
+        dataset_version_id=base.get("dataset_version_id") or "",
+        profile_version_id=base.get("profile_version_id") or "",
+        budget=_loads(base.get("budget"), {}) or None,
+        base_run_id=run_id, mode=snap.get("mode") or "react", case_ids=case_ids)
 
 
 def list_runs(dataset_id: str = "") -> List[dict]:
@@ -567,6 +892,7 @@ def list_runs(dataset_id: str = "") -> List[dict]:
 
 
 def get_run(run_id: str) -> Optional[dict]:
+    from app.services import agent_eval_store as store
     run = db.query_one("SELECT * FROM agent_eval_runs WHERE id = ?", (run_id,))
     if not run:
         return None
@@ -578,11 +904,21 @@ def get_run(run_id: str) -> Optional[dict]:
         d["tools_called"] = _loads(d.get("tools_called"), [])
         d["expected_tools"] = _loads(d.get("expected_tools"), [])
         d["metric_details"] = _loads(d.get("metric_details"), {})
+        d["spec"] = _loads(d.get("spec_json"), {})
+        # v2 动态报告：自动分 + 人工校准并列、结构化证据、复核事件、逐例门禁
+        metrics = store.get_metrics("agent_result", d["id"])
+        d["metrics"] = metrics
+        d["calibrated"] = store.calibrated_metrics("agent_result", d["id"])
+        d["evidence"] = store.get_evidence("agent_result", d["id"])
+        d["reviews"] = store.get_reviews("agent_result", d["id"])
+        d["gate"] = store.gate_summary(metrics) if metrics else None
         items.append(d)
     ds = db.query_one("SELECT name FROM eval_datasets WHERE id = ?", (run["dataset_id"],))
     # 嵌套结构（与 RAG get_run 一致）：前端 AgentEvalPanel 消费 run/results/dataset_name
     return {
-        "run": {**run, "summary": _loads(run.get("summary"), {})},
+        "run": {**run, "summary": _loads(run.get("summary"), {}),
+                "snapshot": _loads(run.get("snapshot"), {}),
+                "budget": _loads(run.get("budget"), {})},
         "results": items,
         "dataset_name": ds["name"] if ds else "(评测集已删除)",
     }
@@ -598,15 +934,45 @@ def agent_online_enabled() -> bool:
     return default if value is None else bool(value)
 
 
-def _pick_traces(cursor: str, batch: int = 50) -> List[dict]:
-    where = "agent = 'chat' AND status != 'running' AND ended_at != ''"
+def _pick_traces(batch: int = 50, since: str = "") -> List[dict]:
+    """终态 trace 按 ended_at + id 扫描，work 表去重（不漏晚结束/同时间 trace）。
+
+    since 非空时只取启用时间之后结束的 trace（新配置不回扫全部历史产生费用）。
+    """
+    where = ("t.agent = 'chat' AND t.status != 'running' AND t.ended_at != ''"
+             " AND w.trace_id IS NULL")
     params: list = []
-    if cursor:
-        where += " AND started_at > ?"
-        params.append(cursor)
+    if since:
+        where += " AND t.ended_at >= ?"
+        params.append(since)
     return db.query(
-        f"SELECT * FROM agent_traces WHERE {where} ORDER BY started_at ASC LIMIT ?",
-        (*params, batch))
+        f"SELECT t.* FROM agent_traces t LEFT JOIN agent_eval_online_work w"
+        f" ON w.trace_id = t.id WHERE {where}"
+        f" ORDER BY t.ended_at ASC, t.id ASC LIMIT ?", (*params, batch))
+
+
+def _mark_work(trace_id: str, state: str, eval_id: str = "") -> None:
+    """持久处理记录：sampled/skipped/scored/error 按 trace 去重。"""
+    db.execute(
+        "INSERT INTO agent_eval_online_work (trace_id, state, eval_id, processed_at)"
+        " VALUES (?,?,?,?) ON CONFLICT(trace_id) DO UPDATE SET"
+        " state = excluded.state, eval_id = excluded.eval_id,"
+        " processed_at = excluded.processed_at",
+        (trace_id, state, eval_id, _now()))
+
+
+def agent_online_config() -> dict:
+    """在线采样实际配置（runtime_config 优先，展示与执行同一口径）。"""
+    from app.services.config_manager import runtime_config
+    return {
+        "enabled": agent_online_enabled(),
+        "sample_rate": float(runtime_config.get(
+            "agent_online_sample_rate", getattr(settings, "AGENT_ONLINE_SAMPLE_RATE", 0.1))),
+        "max_per_round": int(runtime_config.get(
+            "agent_online_max_per_round", getattr(settings, "AGENT_ONLINE_MAX_PER_ROUND", 5))),
+        "interval_seconds": int(getattr(settings, "AGENT_ONLINE_INTERVAL_SECONDS", 300)),
+        "since": str(runtime_config.get("agent_online_eval_since") or ""),
+    }
 
 
 async def _eval_trace_row(trace: dict, expected_tools=None, match_mode: str = "superset",
@@ -624,56 +990,78 @@ async def _eval_trace_row(trace: dict, expected_tools=None, match_mode: str = "s
     except Exception as e:
         logger.warning("[Agent在线] 轨迹评分失败 trace=%s: %s", trace["id"], e)
         scores, status, error = {}, "error", str(e)[:500]
-    tools_json = json.dumps(traj["tools"], ensure_ascii=False)[:8000]
+    tools_json = _json_slim(traj["tools"], 8000)
     db.execute(
         "INSERT INTO agent_online_evals (id, created_at, trace_id, agent, user_id, input,"
         " answer, tools_called, task_completion, tool_correctness, argument_correctness,"
         " step_efficiency, plan_quality, plan_adherence, trajectory_judge, metric_details,"
-        " status, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " status, error, schema_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (row_id, _now(), trace["id"], trace.get("agent") or "", trace.get("user_id") or "",
          question[:2000], answer[:4000], tools_json,
          scores.get("task_completion"), scores.get("tool_correctness"),
          scores.get("argument_correctness"), scores.get("step_efficiency"),
          scores.get("plan_quality"), scores.get("plan_adherence"),
          scores.get("trajectory_judge"),
-         json.dumps(scores.get("metric_details") or {}, ensure_ascii=False)[:8000],
-         status, error))
+         _json_slim(scores.get("metric_details") or {}, 8000),
+         status, error, 2))
+    # 同一指标注册表与证据契约（在线无人工标准：过程项按适用性 NA，不声称正确性评估）
+    try:
+        from app.services import agent_eval_metrics as aem
+        from app.services import agent_eval_store as store
+        store.save_metric_results("agent_online", row_id,
+                                  aem.process_rows_from_scores(scores, {}, traj))
+        store.save_evidence("agent_online", row_id, "trace_evidence",
+                            {"answer": answer, "tools": traj["tools"],
+                             "has_plan": traj["has_plan"], "plan_text": traj["plan_text"]})
+    except Exception as e:
+        logger.warning("[Agent在线] 动态指标/证据落库失败（不阻断）: %s", e)
     return {"id": row_id, "trace_id": trace["id"], "status": status, **scores}
 
 
 async def run_round() -> dict:
-    """一轮在线 trace 采样评测（周期任务与测试共用入口）。"""
+    """一轮在线 trace 采样评测（周期任务与测试共用入口；work 表去重防重复计费）。"""
     from app.services.config_manager import runtime_config
     if not agent_online_enabled():
         return {"enabled": False, "evaluated": 0}
-    cursor = str(runtime_config.get(_CURSOR_KEY) or "")
-    candidates = await asyncio.to_thread(_pick_traces, cursor)
+    since = str(runtime_config.get("agent_online_eval_since") or "")
+    candidates = await asyncio.to_thread(_pick_traces, 50, since)
     if not candidates:
         return {"enabled": True, "evaluated": 0, "candidates": 0}
-    rate = max(0.0, min(1.0, float(getattr(settings, "AGENT_ONLINE_SAMPLE_RATE", 0.1))))
-    cap = max(1, int(getattr(settings, "AGENT_ONLINE_MAX_PER_ROUND", 5)))
-    sampled = [t for t in candidates if random.random() < rate][:cap]
-    evaluated = 0
-    for trace in sampled:
+    rate = max(0.0, min(1.0, float(runtime_config.get(
+        "agent_online_sample_rate", getattr(settings, "AGENT_ONLINE_SAMPLE_RATE", 0.1)))))
+    cap = max(1, int(runtime_config.get(
+        "agent_online_max_per_round", getattr(settings, "AGENT_ONLINE_MAX_PER_ROUND", 5))))
+    evaluated = skipped = sampled = 0
+    for trace in candidates:
+        if sampled >= cap:
+            break  # 剩余候选不写 work，留待下轮（避免漏评）
+        if random.random() >= rate:
+            _mark_work(trace["id"], "skipped")
+            skipped += 1
+            continue
+        sampled += 1
         # 裁判 LLM 出网归属被评测 trace 的发起用户（周期任务无请求上下文）
         uid = str(trace.get("user_id") or "")
         ctx_token = call_context.activate(
             actor_user_id=uid, origin="background",
             job_id=str(trace.get("id") or "")) if uid else None
+        state, eval_id = "error", ""
         try:
             row = await _eval_trace_row(trace)
+            eval_id = row.get("id") or ""
             if row.get("status") == "ok":
                 evaluated += 1
+                state = "scored"
         except Exception as e:
             logger.warning("[Agent在线] 单条评测异常（跳过）: %s", e)
         finally:
             if ctx_token is not None:
                 call_context.deactivate(ctx_token)
-    new_cursor = max(t.get("started_at") or "" for t in candidates)
-    if new_cursor > cursor:
-        runtime_config.set(_CURSOR_KEY, new_cursor)
-    logger.info("[Agent在线] 本轮候选 %d 条，采样评测 %d 条", len(candidates), evaluated)
-    return {"enabled": True, "candidates": len(candidates), "evaluated": evaluated}
+        _mark_work(trace["id"], state, eval_id)
+    logger.info("[Agent在线] 本轮候选 %d 条，采样 %d 评测 %d 跳过 %d",
+                len(candidates), sampled, evaluated, skipped)
+    return {"enabled": True, "candidates": len(candidates), "evaluated": evaluated,
+            "sampled": sampled, "skipped": skipped}
 
 
 async def evaluate_trace(trace_id: str, expected_tools=None, match_mode: str = "superset",
@@ -684,13 +1072,22 @@ async def evaluate_trace(trace_id: str, expected_tools=None, match_mode: str = "
         raise ValueError("trace 不存在")
     if match_mode not in MATCH_MODES:
         raise ValueError(f"无效匹配模式（{'/'.join(MATCH_MODES)}）")
-    return await _eval_trace_row(trace, expected_tools, match_mode, args_match)
+    row = await _eval_trace_row(trace, expected_tools, match_mode, args_match)
+    # 手动复评同样写处理记录，避免周期采样对同一 trace 重复计费
+    _mark_work(trace_id, "scored" if row.get("status") == "ok" else "error",
+               row.get("id") or "")
+    return row
+
+
+def _window_since(days: int) -> str:
+    """汇总与明细统一时间窗：近 N 天（含今天，从 N-1 天前零点起）。"""
+    return (datetime.now() - timedelta(days=max(1, days) - 1)).replace(
+        hour=0, minute=0, second=0, microsecond=0).isoformat()
 
 
 def aggregate(days: int = 7) -> dict:
     """近 N 天在线 Agent 评测聚合（质量指标回流 + 告警规则消费）。"""
-    since = (datetime.now() - timedelta(days=max(1, days) - 1)).replace(
-        hour=0, minute=0, second=0, microsecond=0).isoformat()
+    since = _window_since(days)
     row = db.query_one(
         "SELECT COUNT(*) AS n, AVG(task_completion) AS tc, AVG(tool_correctness) AS tcor,"
         " AVG(step_efficiency) AS se, AVG(trajectory_judge) AS tj,"
@@ -706,16 +1103,23 @@ def aggregate(days: int = 7) -> dict:
             "avg_trajectory_judge": _avg("tj"), "low_count": int(row.get("low") or 0)}
 
 
-def list_online(limit: int = 50, offset: int = 0) -> dict:
-    """在线 Agent 评测明细（返回前脱敏，原始落库不改写）。"""
+def list_online(limit: int = 50, offset: int = 0, days: int = 7) -> dict:
+    """在线 Agent 评测明细（与 aggregate 同一时间窗；返回前脱敏，原始落库不改写）。"""
     from app.core.log_setup import redact_log_text
+    since = _window_since(days)
     total = int((db.query_one(
-        "SELECT COUNT(*) AS n FROM agent_online_evals") or {}).get("n") or 0)
+        "SELECT COUNT(*) AS n FROM agent_online_evals WHERE created_at >= ?",
+        (since,)) or {}).get("n") or 0)
     rows = db.query(
-        "SELECT * FROM agent_online_evals ORDER BY created_at DESC LIMIT ? OFFSET ?",
-        (max(1, min(200, limit)), max(0, offset)))
+        "SELECT * FROM agent_online_evals WHERE created_at >= ?"
+        " ORDER BY created_at DESC LIMIT ? OFFSET ?",
+        (since, max(1, min(200, limit)), max(0, offset)))
+    from app.services import agent_eval_store as store
     items = []
     for r in rows:
+        # v2 动态口径：在线结果同样挂指标/证据/复核（owner_kind=agent_online）
+        calibrated = store.calibrated_metrics("agent_online", r["id"])
+        evidence = store.get_evidence("agent_online", r["id"])
         items.append({
             "id": r["id"],
             "created_at": (r.get("created_at") or "")[:16],
@@ -733,8 +1137,13 @@ def list_online(limit: int = 50, offset: int = 0) -> dict:
             "trajectory_judge": r.get("trajectory_judge"),
             "metric_details": _loads(r.get("metric_details"), {}),
             "status": r.get("status") or "ok",
+            "metrics": calibrated,
+            "gate": store.gate_summary(calibrated) if calibrated else None,
+            "evidence": [{"id": e["id"], "kind": e["kind"], "truncated": e["truncated"],
+                          "payload": e["payload"]} for e in evidence],
+            "reviews": store.get_reviews("agent_online", r["id"]),
         })
-    return {"items": items, "total": total}
+    return {"items": items, "total": total, "days": max(1, days)}
 
 
 # ---------------------------------------------------------------------------

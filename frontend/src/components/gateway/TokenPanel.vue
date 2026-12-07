@@ -8,22 +8,22 @@
           <strong>Agent 侧</strong>上下文段构成与历史基线对比（自可观测性迁移）。
         </p>
       </div>
-      <div class="head-tools">
-        <select v-model.number="days" class="field-input sm" @change="load">
+      <div v-if="showDaysControl" class="head-tools">
+        <select v-model.number="days" class="field-input sm" @change="load(1)">
           <option :value="7">近 7 天</option>
           <option :value="14">近 14 天</option>
           <option :value="30">近 30 天</option>
         </select>
-        <button class="btn btn-ghost sm" :disabled="loading" @click="load">{{ loading ? '加载中…' : '刷新' }}</button>
+        <button class="btn btn-ghost sm" :disabled="loading" @click="refresh(1)">{{ loading ? '加载中…' : '刷新' }}</button>
       </div>
     </div>
 
     <p v-if="errorMsg" class="err-tip">{{ errorMsg }}</p>
-    <div v-if="loading && !data" class="mini-loading">加载 Token 分析中…</div>
+    <div v-if="loading && !data && needsAnalysis" class="mini-loading">加载 Token 分析中…</div>
 
     <template v-if="data">
-      <!-- ============ 总览卡 ============ -->
-      <div class="stat-grid">
+      <!-- ============ 子项：用量概览 ============ -->
+      <div v-if="section === 'overview'" class="stat-grid">
         <div class="stat-card">
           <span class="stat-label">网关 Token 总量（近 {{ days }} 天）</span>
           <span class="stat-value">{{ formatNum(gw.overview.tokens) }}</span>
@@ -49,8 +49,8 @@
         </div>
       </div>
 
-      <!-- ============ 每日 Token 趋势 ============ -->
-      <section class="card">
+      <!-- ============ 子项：每日消耗 ============ -->
+      <section v-if="section === 'trend'" class="card">
         <h3 class="card-title">每日 Token 消耗趋势（网关请求日志）</h3>
         <div v-if="gw.daily.length" class="trend-chart">
           <div v-for="d in gw.daily" :key="d.day" class="trend-col" :title="`${d.day} · Token ${formatNum(d.tokens)} · 请求 ${d.total}`">
@@ -61,10 +61,11 @@
         <div v-else class="mini-empty">暂无调用数据</div>
       </section>
 
-      <!-- ============ 按密钥：用量 × 配额水位 ============ -->
-      <section class="card">
+      <!-- ============ 子项：密钥用量与配额 ============ -->
+      <section v-if="section === 'keys'" class="card">
         <h3 class="card-title">按密钥用量与配额水位</h3>
-        <table v-if="mergedKeys.length" class="mini-table">
+        <div class="table-scroll">
+        <table v-if="mergedKeys.length" class="mini-table wide">
           <thead>
             <tr>
               <th>密钥</th><th>类型</th>
@@ -101,12 +102,12 @@
           </tbody>
         </table>
         <div v-else class="mini-empty">暂无密钥用量数据</div>
+        </div>
         <p class="card-note">窗口 Token = 所选时间范围内该密钥请求日志累计；累计已用 = 密钥全生命周期计数（配额扣减口径）。</p>
       </section>
 
-      <!-- ============ 按模型 / 按渠道 ============ -->
-      <div class="two-col">
-        <section class="card">
+      <!-- ============ 子项：模型用量 ============ -->
+      <section v-if="section === 'models'" class="card">
           <h3 class="card-title">按模型</h3>
           <div class="table-scroll">
           <table v-if="gw.by_model.length" class="mini-table wide">
@@ -128,9 +129,12 @@
           </div>
           <div v-if="!gw.by_model.length" class="mini-empty">暂无数据</div>
           <p class="card-note">输入/输出/命中缓存/未命中缓存均以模型厂商反馈的 usage 为准；未命中 = 输入 − 命中。</p>
-        </section>
-        <section class="card">
+      </section>
+
+      <!-- ============ 子项：渠道用量 ============ -->
+      <section v-if="section === 'channels'" class="card">
           <h3 class="card-title">按渠道（路由规则）</h3>
+          <div class="table-scroll">
           <table v-if="gw.by_channel.length" class="mini-table">
             <thead><tr><th>渠道</th><th class="num">请求</th><th class="num">Token</th><th class="num">成功率</th></tr></thead>
             <tbody>
@@ -144,11 +148,11 @@
             </tbody>
           </table>
           <div v-else class="mini-empty">暂无数据</div>
-        </section>
-      </div>
+          </div>
+      </section>
 
-      <!-- ============ 按业务路由（角色）：密钥用量分析的业务口径 ============ -->
-      <section class="card">
+      <!-- ============ 子项：业务路由用量 ============ -->
+      <section v-if="section === 'roles'" class="card">
         <h3 class="card-title">按业务路由（角色）</h3>
         <div class="table-scroll">
         <table v-if="(gw.by_role || []).length" class="mini-table wide">
@@ -178,8 +182,8 @@
         <p class="card-note">后台任务（笔记整理/在线评测等）已按发起人恢复归属：「已归属用户」= 计入该用户绑定密钥的请求数，其余才走系统内部密钥。</p>
       </section>
 
-      <!-- ============ Agent 侧：历史基线对比 ============ -->
-      <section class="card" v-if="agent.token_comparison">
+      <!-- ============ 子项：历史基线 ============ -->
+      <section class="card" v-if="section === 'baseline' && agent.token_comparison">
         <h3 class="card-title">Agent 上下文用量 · 历史基线对比</h3>
         <div class="token-compare">
           <div class="compare-item">
@@ -199,12 +203,15 @@
           </div>
         </div>
         <p class="token-note down" v-if="agent.token_comparison.trend === 'down'">✓ 平均用量较前期下降 {{ Math.abs(agent.token_comparison.delta_pct) }}%，优化见效。</p>
-        <p class="token-note up" v-else-if="agent.token_comparison.trend === 'up'">↑ 平均用量较前期上升 {{ agent.token_comparison.delta_pct }}%，建议关注下方各段构成定位增量来源。</p>
-        <p class="token-note warn" v-if="agent.overview.token_overuse">⚠ 单请求平均 Token（{{ formatNum(agent.overview.avg_tokens_per_request) }}）已超过告警阈值 {{ formatNum(agent.overview.token_warn_threshold) }}。会话窗口为 128K 连续窗口，可在「可观测性 → 我的上下文」查看四层压缩链（L0 落盘/去重 → L1 微压缩 → L2 Auto 95K → L3 兜底 119K）与工具结果占用，必要时手动压缩或新开对话。</p>
+        <p class="token-note up" v-else-if="agent.token_comparison.trend === 'up'">↑ 平均用量较前期上升 {{ agent.token_comparison.delta_pct }}%，建议前往<a class="ctx-link" @click="goContext">「Agent 上下文构成」子项</a>定位增量来源。</p>
+        <p class="token-note warn" v-if="agent.overview.token_overuse">⚠ 单请求平均 Token（{{ formatNum(agent.overview.avg_tokens_per_request) }}）已超过告警阈值 {{ formatNum(agent.overview.token_warn_threshold) }}。会话窗口为 128K 连续窗口，可在<a class="ctx-link" @click="goContext">本模块「Agent 上下文构成」</a>查看四层压缩链（L0 落盘/去重 → L1 微压缩 → L2 Auto 95K → L3 兜底 119K）与工具结果占用，必要时手动压缩或新开对话；个人上下文详情见<a class="ctx-link" @click="goMyContext">可观测性 → 我的上下文</a>。</p>
       </section>
+      <div v-else-if="section === 'baseline'" class="mini-empty">暂无历史基线数据（需至少 2 次带度量的请求）</div>
+    </template>
 
-      <!-- ============ Agent 侧：上下文构成（最新对话 / 历史对话 / 窗口聚合） ============ -->
-      <section class="card">
+    <!-- ============ 子项：Agent 上下文构成（最新对话 / 历史对话 / 窗口聚合） ============ -->
+    <!-- latest/history 仅依赖 context-explorer，不依赖合并统计响应 -->
+    <section v-if="section === 'context'" class="card">
         <div class="ctx-head">
           <h3 class="card-title">Agent 上下文构成 · 按语义段</h3>
           <div class="ctx-modes">
@@ -322,7 +329,6 @@
         <p class="card-note">窗口聚合 = 所选时间范围内全部请求的累计；点击行展开最近会话明细。</p>
         </template>
       </section>
-    </template>
 
     <!-- ============ Token 钻取模态：某模型/某渠道每次请求的 Token 明细 ============ -->
     <div v-if="drill.visible" class="drill-overlay" @click.self="closeDrill">
@@ -382,11 +388,14 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, onActivated, onDeactivated, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { useQueryCacheStore, TTL_MONITOR } from '@/stores/queryCache'
 import { getGatewayTokenAnalysis, getContextExplorer, getGatewayTokenRequests } from '@/api'
 import { roleLabel } from '@/utils/roleLabels'
 
+const props = defineProps({ section: { type: String, default: 'overview' } })
+const router = useRouter()
 const queryCache = useQueryCacheStore()
 
 const days = ref(7)
@@ -394,6 +403,15 @@ const loading = ref(false)
 const errorMsg = ref('')
 const data = ref(null)
 const expandedSegs = ref(new Set())
+let active = true
+let loadSeq = 0
+let drillSeq = 0
+let explorerSeq = 0
+
+// 前 7 项与 context 的 window 模式共用合并响应；latest/history 只依赖 Explorer
+const needsAnalysis = computed(() => props.section !== 'context' || ctxMode.value === 'window')
+// latest/history 使用自身日期/会话口径，不展示无效的统计窗口控件
+const showDaysControl = computed(() => needsAnalysis.value)
 
 // Token 钻取：点击「按模型 / 按渠道」表格行 → 拉取该维度每次请求的 Token 明细
 const drill = reactive({
@@ -462,22 +480,27 @@ function toggleSeg(seg) {
 }
 
 // Token 分析经统一查询缓存（监控类 30s TTL）；天数切换/手动刷新 force 重拉
+// 参数先捕获不可变快照，缓存键与实际请求同值；回写检查序号与激活状态
 async function load(force = 0) {
+  const seq = ++loadSeq
+  const daysSnap = days.value
   loading.value = true
   errorMsg.value = ''
   try {
-    const payload = await queryCache.cachedGet('usage', { kind: 'token-analysis', days: days.value },
-      async () => (await getGatewayTokenAnalysis(days.value, 'days')).data,
-      { ttl: TTL_MONITOR, force: !!force, onRevalidate: (d) => { data.value = d } })
-    data.value = payload
+    const payload = await queryCache.cachedGet('usage', { kind: 'token-analysis', days: daysSnap },
+      async () => (await getGatewayTokenAnalysis(daysSnap, 'days')).data,
+      { ttl: TTL_MONITOR, force: !!force, onRevalidate: (d) => { if (seq === loadSeq && active) data.value = d } })
+    if (seq === loadSeq && active) data.value = payload
   } catch (e) {
-    errorMsg.value = e.response?.data?.detail || '加载 Token 分析失败'
+    if (seq === loadSeq && active) errorMsg.value = e.response?.data?.detail || '加载 Token 分析失败'
   } finally {
-    loading.value = false
+    if (seq === loadSeq && active) loading.value = false
   }
 }
 
 async function openDrill(dim, name) {
+  const seq = ++drillSeq
+  const daysSnap = days.value
   drill.dim = dim
   drill.name = name
   drill.visible = true
@@ -487,38 +510,42 @@ async function openDrill(dim, name) {
   drill.count = 0
   drill.tokens = 0
   try {
-    const params = { days: days.value }
+    const params = { days: daysSnap }
     if (dim === 'model') params.model = name
     else if (dim === 'role') params.role = name
     else params.channel = name
     const res = await getGatewayTokenRequests(params)
+    if (seq !== drillSeq || !active) return
     drill.requests = res.data.requests || []
     drill.count = res.data.count || 0
     drill.tokens = res.data.tokens || 0
   } catch (e) {
-    drill.error = e.response?.data?.detail || '加载 Token 明细失败'
+    if (seq === drillSeq && active) drill.error = e.response?.data?.detail || '加载 Token 明细失败'
   } finally {
-    drill.loading = false
+    if (seq === drillSeq && active) drill.loading = false
   }
 }
 
 function closeDrill() {
   drill.visible = false
+  drillSeq++ // 作废旧钻取请求，迟到响应不得回填
 }
 
 async function loadExplorer({ date = '', sessionId = '', traceId = '' } = {}) {
+  const seq = ++explorerSeq
   explorerLoading.value = true
   explorerError.value = ''
   try {
     const res = await getContextExplorer({ date, sessionId, traceId })
+    if (seq !== explorerSeq || !active) return
     explorer.value = res.data
     histDate.value = date
     histSessionId.value = res.data.session_id || ''
     histTraceId.value = res.data.selected_trace_id || ''
   } catch (e) {
-    explorerError.value = e.response?.data?.detail || '加载上下文构成失败'
+    if (seq === explorerSeq && active) explorerError.value = e.response?.data?.detail || '加载上下文构成失败'
   } finally {
-    explorerLoading.value = false
+    if (seq === explorerSeq && active) explorerLoading.value = false
   }
 }
 
@@ -526,6 +553,7 @@ function switchCtxMode(mode) {
   ctxMode.value = mode
   if (mode === 'latest') loadExplorer()
   else if (mode === 'history' && !explorer.value) loadExplorer()
+  else if (mode === 'window' && !data.value) load(0) // 窗口聚合依赖合并统计响应
 }
 
 function reloadExplorer() {
@@ -559,10 +587,37 @@ function deltaClass(cur, base) {
   return cur > base ? 'up' : 'down'
 }
 
-onMounted(() => {
-  load()
-  loadExplorer()
+// 按当前子项取数：统计项拉合并响应；context 的 latest/history 只拉 Explorer
+function loadCurrent(force = 0) {
+  if (needsAnalysis.value) load(force)
+  if (props.section === 'context' && ctxMode.value !== 'window' && !explorer.value) loadExplorer()
+}
+
+// 统一刷新入口：latest/history 刷新 Explorer，其余刷新合并统计
+async function refresh(force = 0) {
+  if (props.section === 'context' && ctxMode.value !== 'window') { reloadExplorer(); return }
+  return load(force === 1 ? 1 : 0)
+}
+defineExpose({ refresh })
+
+// 基线提示跳转：本模块 context 子项 / 可观测性「我的上下文」
+function goContext() {
+  router.push({ query: { ...router.currentRoute.value.query, tab: 'tokens', section: 'context' } })
+}
+function goMyContext() {
+  router.push({ path: '/admin/observability', query: { tab: 'metrics', section: 'my-context' } })
+}
+
+// 切子项：关闭钻取并作废旧请求，按新子项 needs 取数
+watch(() => props.section, () => {
+  closeDrill()
+  errorMsg.value = ''
+  loadCurrent(0)
 })
+
+onMounted(() => { loadCurrent() })
+onActivated(() => { active = true; loadCurrent(0) })
+onDeactivated(() => { active = false; loadSeq++; drillSeq++; explorerSeq++; drill.visible = false })
 </script>
 
 <style scoped>
@@ -647,6 +702,8 @@ onMounted(() => {
 .token-note.down { color: #2e7d32; }
 .token-note.up { color: #b26a00; }
 .token-note.warn { color: #c62828; }
+.ctx-link { color: var(--color-primary); cursor: pointer; text-decoration: underline; }
+.ctx-link:hover { opacity: 0.8; }
 
 /* 段构成 */
 .ctx-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }

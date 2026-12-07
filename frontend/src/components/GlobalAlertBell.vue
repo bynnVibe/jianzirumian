@@ -118,7 +118,7 @@ async function poll() {
 
 function goAlerts() {
   toast.value = ''
-  router.push({ name: 'Observability', query: { tab: 'metrics', focus: 'alerts' } })
+  router.push({ name: 'Observability', query: { tab: 'metrics', section: 'alerts' } })
 }
 
 watch(() => auth.canOps, (v) => { if (v) { firstLoad = true; poll() } })

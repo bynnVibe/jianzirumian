@@ -42,7 +42,7 @@
           <div class="work-head">
             <div>
               <h2>{{ selectedTarget.name }}</h2>
-              <p class="work-sub">当前文本 {{ (selectedTarget.text || '').length }} 字</p>
+              <p class="work-sub">当前文本 {{ (selectedTarget.text || '').length }} 字 · <em class="tag scope-note">非完整 Agent 回归</em></p>
             </div>
             <button class="btn btn-primary" :disabled="startingEval || busy" @click="startEval">
               <span v-if="startingEval" class="spinner-xs"></span>
@@ -59,6 +59,29 @@
             <pre class="text-box">{{ selectedTarget.text }}</pre>
           </details>
 
+          <!-- 关联完整 Agent 回归（选填） -->
+          <details class="card pse-collapse">
+            <summary>关联完整 Agent 回归运行（选填）</summary>
+            <p class="pse-hint">专项评测为静态断言 + Rubric + 快速 A/B，不代替完整 Agent 回归结论。可关联已完成的回归运行作为基线/候选，供发布决策追溯。</p>
+            <div class="link-controls">
+              <label class="link-field">
+                <span class="link-label">基线运行</span>
+                <select v-model="linkBaseline" class="text-input" :disabled="busy">
+                  <option value="">不关联</option>
+                  <option v-for="o in agentRunOptions" :key="'b' + o.id" :value="o.id">{{ o.label }}</option>
+                </select>
+              </label>
+              <label class="link-field">
+                <span class="link-label">候选运行</span>
+                <select v-model="linkCandidate" class="text-input" :disabled="busy">
+                  <option value="">不关联</option>
+                  <option v-for="o in agentRunOptions" :key="'c' + o.id" :value="o.id">{{ o.label }}</option>
+                </select>
+              </label>
+            </div>
+            <p v-if="!agentRunOptions.length" class="pse-hint">暂无已完成的 Agent 回归运行，可先在「Agent 评测 · 任务」中发起。</p>
+          </details>
+
           <!-- 历史评测 -->
           <div class="card" v-if="evals.length">
             <div class="card-head"><h3>评测历史</h3></div>
@@ -72,6 +95,7 @@
                 <span class="eh-score" :class="scoreTone(e.overall_score)">{{ e.overall_score != null ? e.overall_score.toFixed(2) : '—' }}</span>
                 <span class="eh-status" :class="e.status">{{ statusText(e.status) }}</span>
                 <span class="eh-time">{{ fmtTime(e.created_at) }}</span>
+                <em v-if="e.baseline_run_id || e.candidate_run_id" class="tag linked">已关联回归</em>
                 <em v-if="e.published" class="tag published">已上线</em>
               </li>
             </ul>
@@ -83,6 +107,24 @@
               <span class="spinner-xs"></span> 评测执行中，正在打分与生成优化建议…
             </div>
             <template v-else>
+              <!-- 关联的完整 Agent 回归 -->
+              <div v-if="selectedEval.baseline_run_id || selectedEval.candidate_run_id" class="card linked-card">
+                <div class="card-head"><h3>关联完整 Agent 回归</h3>
+                  <button class="btn btn-outline btn-sm" @click="goAgentTasks">查看回归任务</button>
+                </div>
+                <div class="linked-runs">
+                  <div v-if="selectedEval.baseline_run_id" class="linked-run">
+                    <span class="link-label">基线</span>
+                    <span class="linked-run-name">{{ linkedRunLabel(selectedEval.baseline_run_id) }}</span>
+                  </div>
+                  <div v-if="selectedEval.candidate_run_id" class="linked-run">
+                    <span class="link-label">候选</span>
+                    <span class="linked-run-name">{{ linkedRunLabel(selectedEval.candidate_run_id) }}</span>
+                  </div>
+                </div>
+                <p class="pse-hint">本专项评测结论（含快速 A/B）不代替完整 Agent 回归门禁；发布前请核对关联回归的门禁结果。</p>
+              </div>
+
               <!-- 总分 + 断言 -->
               <div class="card">
                 <div class="card-head">
@@ -189,11 +231,14 @@
 
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   listPromptSkillTargets, getPromptVersions, startPromptSkillEval,
   listPromptSkillEvals, getPromptSkillEval, startPromptSkillAB, publishPromptSkill,
-  listEvalDatasets,
+  listEvalDatasets, listAgentEvalRuns,
 } from '@/api'
+
+const router = useRouter()
 
 const targets = ref([])
 const selectedTarget = ref(null)
@@ -206,6 +251,14 @@ const evals = ref([])
 const selectedEval = ref(null)
 const editingSuggestion = ref('')
 const abDatasetId = ref('')
+
+// 关联完整 Agent 回归运行（选填；快速 A/B 不代替回归结论）
+const agentRuns = ref([])
+const linkBaseline = ref('')
+const linkCandidate = ref('')
+const agentRunOptions = computed(() => agentRuns.value
+  .filter((r) => ['completed', 'finished'].includes(r.status))
+  .map((r) => ({ id: r.id, label: runLabel(r) })))
 
 const startingEval = ref(false)
 const startingAB = ref(false)
@@ -238,11 +291,21 @@ async function loadAll() {
       if (match) selectedTarget.value = match
     }
     await loadVersions()
+    loadAgentRuns()
   } catch (err) {
     errorMsg.value = err.response?.data?.detail || err.message || '加载失败'
   } finally {
     loading.value = false
     loadingTargets.value = false
+  }
+}
+
+async function loadAgentRuns() {
+  try {
+    const res = await listAgentEvalRuns()
+    agentRuns.value = res.data.runs || []
+  } catch {
+    agentRuns.value = []
   }
 }
 
@@ -261,6 +324,8 @@ async function selectTarget(t) {
   editingSuggestion.value = ''
   errorMsg.value = ''
   okMsg.value = ''
+  linkBaseline.value = ''
+  linkCandidate.value = ''
   stopPoll()
   await loadEvals()
   // 默认打开最近一次评测详情
@@ -286,7 +351,9 @@ async function startEval() {
   errorMsg.value = ''
   okMsg.value = ''
   try {
-    const res = await startPromptSkillEval(selectedTarget.value.target_type, selectedTarget.value.target_id)
+    const res = await startPromptSkillEval(
+      selectedTarget.value.target_type, selectedTarget.value.target_id,
+      linkBaseline.value, linkCandidate.value)
     await loadEvals()
     await openEval(res.data.eval_id)
     startPoll()
@@ -363,6 +430,18 @@ async function publish() {
 }
 
 // ---- 展示辅助 ----
+function runLabel(r) {
+  const verdict = r.summary?.gate?.verdict ? ` · 门禁${r.summary.gate.verdict}` : ''
+  return `${r.dataset_name || '(评测集已删除)'} · ${fmtTime(r.started_at)}${verdict}`
+}
+function linkedRunLabel(runId) {
+  if (!runId) return ''
+  const hit = agentRuns.value.find((r) => r.id === runId)
+  return hit ? runLabel(hit) : runId
+}
+function goAgentTasks() {
+  router.push({ name: 'EvalOverview', query: { domain: 'agent', tab: 'tasks' } })
+}
 function statusText(s) {
   return { running: '执行中', finished: '已完成', failed: '失败' }[s] || s
 }
@@ -421,6 +500,17 @@ function fmtTime(iso) {
 .tag.builtin { background: #f3ecdf; color: #8a6b2f; }
 .tag.published { background: #e3f0e6; color: #2e7d32; }
 .tag.archived { background: #f0ebe3; }
+.tag.scope-note { background: #f3ecdf; color: #8a6b2f; }
+.tag.linked { background: #eaeef5; color: #3a4f7a; }
+
+.link-controls { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 8px; }
+.link-field { flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 4px; }
+.link-label { font-size: 11px; font-weight: 600; color: var(--color-text-secondary); }
+.linked-card { border-color: #c9d4e8; }
+.linked-runs { display: flex; flex-direction: column; gap: 6px; }
+.linked-run { display: flex; align-items: baseline; gap: 8px; font-size: 12px; }
+.linked-run-name { color: var(--color-text); word-break: break-all; }
+.btn-sm { padding: 4px 10px; font-size: 12px; }
 
 .pse-work { display: flex; flex-direction: column; gap: 14px; }
 .work-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }

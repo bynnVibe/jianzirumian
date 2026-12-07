@@ -12,31 +12,86 @@
           <p v-else class="header-sub">了解自己的使用情况与服务完成情况，仅展示当前账号的业务统计。</p>
         </div>
         <div class="header-actions">
-          <div class="days-switch">
-            <button
-              class="day-btn"
-              :class="{ active: rangeMode === 'today' }"
-              :disabled="loading"
-              @click="changeRange('today')"
-            >今日</button>
-            <button
-              v-for="d in [7, 30]"
-              :key="d"
-              class="day-btn"
-              :class="{ active: rangeMode === 'days' && days === d }"
-              :disabled="loading"
-              @click="changeRange('days', d)"
-            >近{{ d }}天</button>
-          </div>
-          <button class="btn btn-ghost" :disabled="loading" @click="loadAll(1)">
-            {{ loading ? '加载中…' : '刷新' }}
+          <!-- 普通用户：个人概览沿用全局时间口径 -->
+          <template v-if="!canOps">
+            <div class="days-switch">
+              <button
+                class="day-btn"
+                :class="{ active: rangeMode === 'today' }"
+                :disabled="loading"
+                @click="changeRange('today')"
+              >今日</button>
+              <button
+                v-for="d in [7, 30]"
+                :key="d"
+                class="day-btn"
+                :class="{ active: rangeMode === 'days' && days === d }"
+                :disabled="loading"
+                @click="changeRange('days', d)"
+              >近{{ d }}天</button>
+            </div>
+            <button class="btn btn-ghost" :disabled="loading" @click="refreshCurrent">
+              {{ loading ? '加载中…' : '刷新' }}
+            </button>
+          </template>
+          <!-- 运维：只强制刷新当前子项，不影响其他子项已缓存的筛选与分页 -->
+          <button v-else class="btn btn-ghost" :disabled="loading" @click="refreshCurrent">
+            {{ loading ? '加载中…' : '刷新当前项' }}
           </button>
         </div>
       </div>
     </header>
 
-    <div class="obs-body">
-      <p v-if="errorMsg" class="inline-error">{{ errorMsg }}</p>
+    <!-- ============ 区域1：功能模块（普通用户不套用运维菜单） ============ -->
+    <nav v-if="canOps" class="ops-tabs" aria-label="可观测性模块">
+      <button
+        v-for="m in OBS_MODULES"
+        :key="m.key"
+        class="ops-tab"
+        :class="{ active: opsTab === m.key }"
+        :aria-current="opsTab === m.key ? 'page' : undefined"
+        @click="selectModule(m.key)"
+      >{{ m.label }}</button>
+    </nav>
+
+    <div class="obs-workspace" :class="{ personal: !canOps }">
+      <!-- ============ 区域2：当前模块的子项 ============ -->
+      <nav v-if="canOps" class="obs-subnav" aria-label="模块子项">
+        <button
+          v-for="s in currentSections"
+          :key="s.key"
+          class="obs-subitem"
+          :class="{ active: opsSection === s.key }"
+          :aria-current="opsSection === s.key ? 'page' : undefined"
+          @click="selectSection(s.key)"
+        >{{ s.label }}</button>
+      </nav>
+
+      <!-- ============ 区域3：只呈现选中子项的详情 ============ -->
+      <div class="obs-detail" ref="detailEl">
+      <div v-if="canOps" class="detail-head">
+        <span class="detail-crumb">{{ detailTitle }}</span>
+        <div class="days-switch" v-if="showRange">
+          <button
+            class="day-btn"
+            :class="{ active: rangeMode === 'today' }"
+            :disabled="loading"
+            @click="changeRange('today')"
+          >今日</button>
+          <button
+            v-for="d in [7, 30]"
+            :key="d"
+            class="day-btn"
+            :class="{ active: rangeMode === 'days' && days === d }"
+            :disabled="loading"
+            @click="changeRange('days', d)"
+          >近{{ d }}天</button>
+        </div>
+      </div>
+      <p v-if="errorMsg" class="inline-error">
+        {{ errorMsg }}
+        <button class="btn btn-ghost sm" :disabled="loading" @click="refreshCurrent">重试</button>
+      </p>
 
       <template v-if="!canOps">
         <p v-if="loading && !businessMetrics" class="empty-hint" role="status">正在加载个人使用概览…</p>
@@ -80,25 +135,26 @@
         </template>
       </template>
       <template v-else>
-      <nav class="ops-tabs" aria-label="可观测性模块">
-        <button class="ops-tab" :class="{ active: opsTab === 'dashboard' }" @click="opsTab = 'dashboard'">DashBoard</button>
-        <button class="ops-tab" :class="{ active: opsTab === 'logs' }" @click="opsTab = 'logs'">日志记录</button>
-        <button class="ops-tab" :class="{ active: opsTab === 'metrics' }" @click="opsTab = 'metrics'">指标监控</button>
-        <button class="ops-tab" :class="{ active: opsTab === 'traces' }" @click="opsTab = 'traces'">链路追踪</button>
-      </nav>
-      <ObsDashboard
-        v-if="opsTab === 'dashboard'"
-        :metrics="metrics"
-        :monitor="monitor"
-        :loading="loading"
-        :range-label="rangeLabel"
-        @drill="openDrill"
-      />
-      <ObsLogs v-else-if="opsTab === 'logs'" @open-trace="openTrace" />
-      <template v-else-if="opsTab === 'metrics'">
-      <!-- 实时告警分析：质量/性能越限自动归因 + 原因分析 + 优化建议（全局铃铛深链 focus=alerts 定位到此） -->
-      <ObsAlerts />
-      <div class="aspect-title">性能指标（请求 / 延迟 / Token / 黄金信号）</div>
+      <p v-if="loading && !sectionReady" class="empty-hint" role="status">正在加载{{ detailTitle }}…</p>
+      <!-- 自加载面板：惰性挂载 + KeepAlive 保留本页筛选/分页/展开状态，隐藏时不请求 -->
+      <KeepAlive>
+        <ObsDashboard
+          v-if="opsTab === 'dashboard'"
+          ref="dashboardRef"
+          :section="opsSection"
+          :metrics="metrics"
+          :monitor="monitor"
+          :loading="loading"
+          :range-label="rangeLabel"
+          @drill="openDrill"
+        />
+        <ObsLogs v-else-if="opsTab === 'logs'" ref="logsRef" @open-trace="openTrace" />
+        <ObsAlerts v-else-if="opsTab === 'metrics' && opsSection === 'alerts'" ref="alertsRef" />
+        <ObsCachePanel v-else-if="opsTab === 'metrics' && opsSection === 'cache'" ref="cacheRef" />
+      </KeepAlive>
+
+      <!-- ============ 指标监控 / 性能指标 ============ -->
+      <template v-if="opsTab === 'metrics' && opsSection === 'performance'">
       <!-- ============ 指标总览 ============ -->
       <section class="cards" v-if="metrics">
         <div class="metric-card drillable" title="请求总数，点击查看明细" @click="openDrill('traces', '请求总数')">
@@ -176,7 +232,11 @@
         </div>
       </section>
 
-      <div class="aspect-title">质量指标（反馈 / 回归 / Skill 预审 / 沉淀建议）</div>
+      <p v-if="!metrics && !loading" class="empty-hint">暂无性能指标数据，点击「刷新当前项」重试。</p>
+      </template>
+
+      <!-- ============ 指标监控 / 质量指标 ============ -->
+      <template v-if="opsTab === 'metrics' && opsSection === 'quality'">
       <section class="cards" v-if="monitor">
         <div class="metric-card drillable" title="点赞，点击查看反馈明细" @click="openDrill('feedbacks', '点赞')">
           <span class="metric-num">{{ monitor.quality.likes }}</span>
@@ -202,7 +262,7 @@
       <!-- ============ 能力缺口沉淀建议（需求6：系统可进化性） ============ -->
       <section class="panel" v-if="sediment && sediment.suggestions && sediment.suggestions.length">
         <div class="panel-head">
-          <span class="panel-title">未满足能力趋势（脱敏汇总）</span>
+          <span class="panel-title">未满足能力趋势（脱敏汇总 · 固定近30天，不随上方区间变化）</span>
           <button class="sediment-btn" @click="router.push('/skills')">查看我的能力建议</button>
         </div>
         <div v-for="s in sediment.suggestions" :key="`${s.scenario}:${s.missing_capability}`" class="sediment-item">
@@ -216,10 +276,15 @@
         </div>
       </section>
 
+      <p v-if="!monitor && !loading" class="empty-hint">暂无质量指标数据，点击「刷新当前项」重试。</p>
+      </template>
+
+      <!-- ============ 指标监控 / 安全指标（Skill 安全预审由质量区迁入） ============ -->
+      <template v-if="opsTab === 'metrics' && opsSection === 'security'">
       <!-- ============ Skill 安全预审（重点暴露拒绝行为） ============ -->
       <section class="panel" v-if="skillReviews">
         <div class="panel-head">
-          <span class="panel-title">Skill 安全预审（添加/修改技能时的安全与能力可行性评审）</span>
+          <span class="panel-title">Skill 安全预审（添加/修改技能时的安全与能力可行性评审 · 最近 50 条，不随上方区间变化）</span>
         </div>
         <div class="cards review-cards">
           <div class="metric-card">
@@ -261,7 +326,6 @@
         <p v-else class="empty-hint">暂无技能预审记录（用户在「Skill 配置」新建/编辑技能时会自动评审并留痕）</p>
       </section>
 
-      <div class="aspect-title">安全指标（网关安全事件 / 工具约束拦截）</div>
       <section class="cards" v-if="monitor">
         <div class="metric-card drillable" title="网关安全事件，点击查看明细" @click="openDrill('sec_events', '网关安全事件')">
           <span class="metric-num" :class="{ warn: monitor.security.events_total }">{{ monitor.security.events_total }}</span>
@@ -271,7 +335,7 @@
           <span class="metric-num" :class="{ warn: monitor.security.pending }">{{ monitor.security.pending }}</span>
           <span class="metric-label">待处置</span>
         </div>
-        <div class="metric-card drillable" title="未确认安全告警（全局弹窗同源），点击前往网关安全审计中心处置" @click="router.push({ name: 'Gateway', query: { tab: 'security' } })">
+        <div class="metric-card drillable" title="未确认安全告警（全局弹窗同源），点击前往网关安全审计中心处置" @click="router.push({ name: 'Gateway', query: { tab: 'security', section: 'events' } })">
           <span class="metric-num" :class="{ warn: monitor.security.unacked_alerts }">{{ monitor.security.unacked_alerts || 0 }}</span>
           <span class="metric-label">待处置告警（去网关处理 →）</span>
         </div>
@@ -284,7 +348,12 @@
           <span class="metric-label">工具约束拦截</span>
         </div>
       </section>
-      <div class="aspect-title">业务指标（资产存量 / 活跃用户 / 语义缓存 / 记忆）</div>
+      <p v-if="!monitor && !loading" class="empty-hint">暂无安全事件数据，点击「刷新当前项」重试。</p>
+      </template>
+
+      <!-- ============ 指标监控 / 业务指标（资产存量口径） ============ -->
+      <template v-if="opsTab === 'metrics' && opsSection === 'business'">
+      <p class="ctx-hint">以下为当前存量资产与累计计数，不随时间区间变化；语义缓存监控已独立为左侧「语义缓存」子项。</p>
       <section class="cards" v-if="monitor">
         <div class="metric-card drillable" title="会话总数，点击查看明细" @click="openDrill('sessions', '会话总数')"><span class="metric-num">{{ monitor.business.counts.sessions || 0 }}</span><span class="metric-label">会话总数</span></div>
         <div class="metric-card drillable" title="消息总数，点击查看明细" @click="openDrill('messages', '消息总数')"><span class="metric-num">{{ monitor.business.counts.messages || 0 }}</span><span class="metric-label">消息总数</span></div>
@@ -295,8 +364,11 @@
         <div class="metric-card drillable" title="记忆条数，点击查看明细" @click="openDrill('memories', '记忆条数')"><span class="metric-num">{{ monitor.business.counts.memories || 0 }}</span><span class="metric-label">记忆条数</span></div>
       </section>
 
-      <!-- ============ 记忆与上下文治理（静态/动态 Markdown 写路径 × 四层压缩链） ============ -->
-      <div class="aspect-title">记忆与上下文治理（静态/动态 Markdown 写路径 × 四层压缩链）</div>
+      <p v-if="!monitor && !loading" class="empty-hint">暂无业务资产数据，点击「刷新当前项」重试。</p>
+      </template>
+
+      <!-- ============ 指标监控 / 记忆与上下文治理（全站写路径 × 四层压缩链） ============ -->
+      <template v-if="opsTab === 'metrics' && opsSection === 'governance'">
       <section class="cards" v-if="monitor && monitor.memory_context">
         <div class="metric-card drillable" title="记忆写路径事件，点击查看明细" @click="openDrill('memory_events', '记忆写路径事件')">
           <span class="metric-num">{{ monitor.memory_context.write_events_total }}</span>
@@ -349,9 +421,15 @@
         </p>
       </section>
 
-      <!-- ============ 语义缓存监控（命中率 / 节省 / 空间 / 语义详情） ============ -->
-      <ObsCachePanel :days="days" />
+      <p v-if="!monitor?.memory_context && !loading" class="empty-hint">暂无治理埋点数据，点击「刷新当前项」重试。</p>
+      <p class="ctx-hint">
+        本项为全站治理口径；当前账号的上下文水位、记忆分类与 Markdown 存储见
+        <button class="sediment-btn" @click="goSection('metrics', 'my-context')">我的上下文与记忆 →</button>
+      </p>
+      </template>
 
+      <!-- ============ 指标监控 / 性能指标（续：每日趋势 · Token 分析入口 · Agent/工具统计） ============ -->
+      <template v-if="opsTab === 'metrics' && opsSection === 'performance'">
       <!-- ============ 每日趋势 ============ -->
       <section class="panel" v-if="metrics">
         <div class="panel-head"><span class="panel-title">每日请求趋势（{{ rangeLabel }}）</span></div>
@@ -382,7 +460,7 @@
       <!-- ============ Token 用量分析已迁移至模型网关（与按密钥用量统计合并） ============ -->
       <p class="token-moved">
         Token 用量分析已移至
-        <router-link class="token-moved-link" :to="{ name: 'Gateway', query: { tab: 'tokens' } }">模型网关 → Token 分析</router-link>
+        <router-link class="token-moved-link" :to="{ name: 'Gateway', query: { tab: 'tokens', section: 'overview' } }">模型网关 → Token 分析</router-link>
         （网关密钥用量 / 配额水位 × Agent 上下文段构成 合并呈现）
       </p>
 
@@ -428,12 +506,9 @@
       </section>
 
       </template>
-      <template v-else-if="opsTab === 'traces'">
-      <nav class="trace-subtabs" role="tablist" aria-label="链路类型">
-        <button class="trace-subtab" :class="{ active: traceTab === 'chat' }" @click="traceTab = 'chat'">对话型链路</button>
-        <button class="trace-subtab" :class="{ active: traceTab === 'tools' }" @click="traceTab = 'tools'">工具调用链路</button>
-      </nav>
-      <template v-if="traceTab === 'chat'">
+
+      <!-- ============ 链路追踪 / 请求追踪 ============ -->
+      <template v-if="opsTab === 'traces' && opsSection === 'chat'">
       <!-- ============ Trace 列表（全链路追踪） ============ -->
       <section class="panel">
         <div class="panel-head">
@@ -484,7 +559,8 @@
       </section>
       </template>
 
-      <template v-else>
+      <!-- ============ 链路追踪 / 工具路由分析 ============ -->
+      <template v-if="opsTab === 'traces' && opsSection === 'routing'">
       <!-- ============ Tool Routing 调用链分析（req2） ============ -->
       <section class="panel" v-if="toolRouting">
         <div class="panel-head">
@@ -579,6 +655,11 @@
         <p class="empty-hint">工具监控、评测、审批与注册表展示已集中到 <router-link v-if="auth.canOps" to="/admin/tools">工具治理中心</router-link><template v-else>工具治理中心（系统管理）</template>：仅标准化评测通过且启用就绪的个人工具才在注册表显示并可被聊天调用。</p>
       </section>
 
+      <p v-if="!toolRouting && !loading" class="empty-hint">暂无工具路由数据，点击「刷新当前项」重试。</p>
+      </template>
+
+      <!-- ============ 链路追踪 / 工具调用链 ============ -->
+      <template v-if="opsTab === 'traces' && opsSection === 'tools'">
       <!-- ============ 按 trace 的工具调用链 ============ -->
       <section class="panel">
         <div class="panel-head">
@@ -605,11 +686,9 @@
       </section>
       </template>
       </template>
-      </template>
 
-      <template v-if="!canOps || opsTab === 'metrics'">
-      <!-- ============ 当前用户：上下文窗口 + 记忆模块概览（登录用户均可见） ============ -->
-      <section class="panel my-context-panel" v-if="myContext">
+      <!-- ============ 我的上下文与记忆（普通用户页尾 / 运维「指标监控」子项；模板只保留一份） ============ -->
+      <section class="panel my-context-panel" v-if="showMyContext && myContext">
         <div class="panel-head">
           <span class="panel-title">我的上下文窗口与记忆概览（{{ rangeLabel }}）</span>
         </div>
@@ -689,9 +768,10 @@
 
         <div class="ctx-sub-title">按对话查看上下文与记忆</div>
         <p class="ctx-hint">
-          上下文与记忆按累计总量统计意义有限：请在下方「对话维度统一视图」选择具体对话，
+          上下文与记忆按累计总量统计意义有限：请在<template v-if="canOps">「链路追踪 / 对话维度视图」</template><template v-else>下方「对话维度统一视图」</template>选择具体对话，
           按天查看每次请求的上下文段构成、请求追踪与调用链，以及该对话/该用户的记忆注入情况。
         </p>
+        <button v-if="canOps" class="btn btn-ghost sm" @click="goSection('traces', 'sessions')">前往对话维度视图 →</button>
 
         <div class="ctx-sub-title">记忆模块概览</div>
         <div class="cards mem-cards">
@@ -727,11 +807,12 @@
         </p>
       </section>
 
-      <!-- ============ 对话维度统一视图（需求2+3：上下文构成 × 请求追踪 × 调用链 合并） ============ -->
-      <section class="panel" v-if="auth.isAuthenticated && !auth.isGuest">
+      <!-- ============ 对话维度统一视图（普通用户页尾 / 运维「链路追踪」子项；模板只保留一份） ============ -->
+      <section class="panel" v-if="showSessions && auth.isAuthenticated && !auth.isGuest">
         <div class="panel-head">
           <span class="panel-title">对话维度统一视图（上下文构成 · 请求追踪 · 调用链 · 记忆）</span>
         </div>
+        <p class="ctx-hint">会话列表按上方时间区间（{{ rangeLabel }}）筛选；选中会话后的「按天」日期 chips 为该会话自身的口径，两者互不影响。</p>
         <div class="sess-select-row">
           <select v-model="selSessionId" class="filter-select sess-select" @change="onSessionChange">
             <option value="">选择对话…</option>
@@ -866,12 +947,11 @@
           </div>
         </template>
       </section>
-      </template>
-
       <!-- ============ 个人工具管理已迁至工具治理中心（/admin/tools） ============ -->
-      <section v-if="auth.isAuthenticated && !auth.isGuest" class="panel">
+      <section v-if="!canOps && auth.isAuthenticated && !auth.isGuest" class="panel">
         <p class="empty-hint">个人工具的添加确认、监控、评测、审批与注册展示已集中到 <router-link v-if="auth.canOps" to="/admin/tools">工具治理中心</router-link><template v-else>工具治理中心（系统管理，仅管理员/运维可见）</template>。</p>
       </section>
+      </div>
     </div>
 
     <!-- ============ 图表 hover tooltip ============ -->
@@ -1129,7 +1209,7 @@
 </template>
 
 <script setup>
-import { ref, computed, nextTick, watch, onMounted, onActivated } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onActivated } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useQueryCacheStore, TTL_MONITOR } from '@/stores/queryCache'
@@ -1139,6 +1219,7 @@ import ObsAlerts from '@/components/observability/ObsAlerts.vue'
 import ObsCachePanel from '@/components/observability/ObsCachePanel.vue'
 import { getMyObservabilityMetrics, getMyContextOverview, getMyContextSessions, getObservabilityMetrics, getObservabilityTraces, getObservabilityTrace, getObservabilityTraceLogs, getSkillReviews, getToolRoutingMetrics, getSessionObservability, getSedimentSuggestions, getObsMonitor, getObsToolChains, getObsDrill, getMyMemoryDrill, getMyCompactDrill, getMyMemoryEvents } from '@/api'
 import { fmtTok, spanTokenText, spanMetaText, traceTokenSummary as traceTokenSummaryOf } from '@/utils/contextTokens'
+import { OBS_MODULES, moduleOf, sectionOf, defaultSection, resolveNav, navQuery, sectionNeeds, rangeApplicable, sectionTitle } from '@/utils/observabilityNavigation'
 
 const auth = useAuthStore()
 const queryCache = useQueryCacheStore()
@@ -1175,23 +1256,61 @@ function showToast(message, error = false) {
   if (toastTimer) clearTimeout(toastTimer)
   toastTimer = setTimeout(() => { toast.value = null }, 2600)
 }
-// 四大模块页签（需求：DashBoard / 日志记录 / 指标监控 / 链路追踪）；支持 ?tab= 深链（全局告警铃铛跳转）
-const opsTab = ref(['dashboard', 'logs', 'metrics', 'traces'].includes(route.query.tab) ? route.query.tab : 'dashboard')
-// 深链定位：?tab=metrics&focus=alerts → 切页签并滚动到告警区
+// ---- 三分区导航：区域1 模块 / 区域2 子项 / 区域3 详情；URL(?tab=&section=) 是当前选择的权威 ----
+const initialNav = resolveNav(route.query)
+const opsTab = ref(initialNav.tab)
+const opsSection = ref(initialNav.section)
+// 模块 → 本页最后使用的子项（切回模块时恢复，未访问过则用默认项）
+const lastSection = reactive({ [initialNav.tab]: initialNav.section })
+const currentSections = computed(() => moduleOf(opsTab.value)?.sections || [])
+const detailTitle = computed(() => sectionTitle(opsTab.value, opsSection.value))
+const showRange = computed(() => !canOps.value || rangeApplicable(opsTab.value, opsSection.value))
+const showMyContext = computed(() => !canOps.value || (opsTab.value === 'metrics' && opsSection.value === 'my-context'))
+const showSessions = computed(() => !canOps.value || (opsTab.value === 'traces' && opsSection.value === 'sessions'))
+const detailEl = ref(null)
+const dashboardRef = ref(null)
+const logsRef = ref(null)
+const alertsRef = ref(null)
+const cacheRef = ref(null)
+const sectionReady = ref(false)
+
+// 缺失/非法参数与旧 focus 深链用 replace 规范化，不产生多余历史记录
+function syncUrl(replace = false) {
+  const { focus, ...rest } = route.query
+  const next = { ...rest, ...navQuery(opsTab.value, opsSection.value) }
+  if (next.tab === route.query.tab && next.section === route.query.section && !focus) return
+  router[replace ? 'replace' : 'push']({ query: next })
+}
+
 function applyRouteQuery() {
-  const tab = route.query.tab
-  if (['dashboard', 'logs', 'metrics', 'traces'].includes(tab)) opsTab.value = tab
-  if (route.query.focus === 'alerts') {
-    nextTick(() => {
-      setTimeout(() => {
-        document.getElementById('obs-alerts')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      }, 300)
-    })
-  }
+  const nav = resolveNav(route.query)
+  opsTab.value = nav.tab
+  opsSection.value = nav.section
+  lastSection[nav.tab] = nav.section
+  if (!nav.exact || route.query.focus) syncUrl(true)
 }
 watch(() => route.query, applyRouteQuery)
-// 链路追踪子页签：对话型链路 / 工具调用链路
-const traceTab = ref('chat')
+
+function selectModule(tab) {
+  goSection(tab, lastSection[tab] || defaultSection(tab))
+}
+function selectSection(section) {
+  goSection(opsTab.value, section)
+}
+function goSection(tab, section) {
+  const next = sectionOf(tab, section) ? section : defaultSection(tab)
+  if (tab === opsTab.value && next === opsSection.value) return
+  opsTab.value = tab
+  opsSection.value = next
+  lastSection[tab] = next
+  syncUrl()
+}
+// 子项切换：区域3 回到顶部（不继承上一子项的滚动位置），再按需求映射取数
+watch([opsTab, opsSection], () => {
+  sectionReady.value = false
+  if (detailEl.value) detailEl.value.scrollTop = 0
+  loadSection(0).catch(() => {})
+})
 const monitor = ref(null)
 const toolChains = ref([])
 // 对话维度统一视图（需求2）
@@ -1218,100 +1337,125 @@ const logsError = ref('')
 const logWarnings = ref([])
 let traceRequestId = 0
 let logsRequestId = 0
+let tracesRequestId = 0
 
-onMounted(() => { loadAll(0); applyRouteQuery() })
+onMounted(() => { applyRouteQuery(); loadSection(0) })
 
-// 按当前 Tab 按需加载（不再全量 Promise.all）：未加载/版本落后的 Tab 才发请求，
-// 热切换不重复拉相同 GET；KeepAlive 回页时按资源版本判断是否重验
-const loadedTabs = new Set()
-const tabVersions = {}
-function versionSig() {
-  const v = queryCache.versions
-  return `${v.usage || 0}|${v.alerts || 0}|${v.skills || 0}|${v.sessions || 0}`
+// ---- 按子项取数：needs 声明什么就取什么，未访问的子项不预取 ----
+// 新鲜度交给 queryCache（TTL / 资源版本 / 在途去重），不再以「曾加载」永久跳过过期重验
+const SECTION_LOADERS = {
+  metrics: (r) => loadMetrics(r),
+  monitor: (r) => loadMonitor(r),
+  reviews: (r) => loadSkillReviews(r),
+  sediment: (r) => loadSediment(r),
+  routing: (r) => loadToolRouting(r),
+  chains: (r) => loadToolChains(r),
+  traces: (r) => loadTraces(r),
+  myContext: (r) => loadMyContextOverview(r),
+  mySessions: (r) => loadMySessions(r),
 }
-const TAB_LOADERS = {
-  dashboard: (r) => Promise.all([loadMetrics(r), loadMonitor(r)]),
-  logs: () => Promise.resolve(), // ObsLogs 组件自行加载
-  metrics: (r) => Promise.all([loadMetrics(r), loadMonitor(r), loadSkillReviews(), loadToolRouting(r), loadSediment(), loadMyContext()]),
-  traces: (r) => Promise.all([loadTraces(), loadToolChains(r)]),
+let sectionSeq = 0
+// 时间口径签名：快速切「今日/近7天/近30天」时，旧响应不得覆盖新内容
+function rangeSig() {
+  return `${rangeMode.value}:${days.value}`
 }
-async function loadTab(tab, refresh = 0) {
-  const loader = TAB_LOADERS[tab]
-  if (!loader) return
-  await loader(refresh)
-  loadedTabs.add(tab)
-  tabVersions[tab] = versionSig()
-}
-watch(opsTab, (tab) => {
-  if (!canOps.value) return
-  if (!loadedTabs.has(tab) || tabVersions[tab] !== versionSig()) {
-    loadTab(tab).catch(() => {})
-  }
-})
-onActivated(() => {
-  if (canOps.value && loadedTabs.has(opsTab.value) && tabVersions[opsTab.value] !== versionSig()) {
-    loadTab(opsTab.value).catch(() => {})
-  }
-})
 
-async function loadAll(refresh = 0) {
+async function loadSection(refresh = 0) {
+  const seq = ++sectionSeq
+  const sig = rangeSig()
   loading.value = true
   errorMsg.value = ''
   try {
-    if (canOps.value) {
-      if (refresh) loadedTabs.clear() // 手动刷新/改时间范围：其余 Tab 切到时重拉
-      await loadTab(opsTab.value, refresh)
-    } else {
-      businessMetrics.value = null
+    if (!canOps.value) {
       const data = await queryCache.cachedGet('sessions',
         { kind: 'my-metrics', days: days.value, range: rangeMode.value },
         async () => (await getMyObservabilityMetrics(days.value, rangeMode.value)).data,
-        { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { businessMetrics.value = d } })
-      businessMetrics.value = data
-      await loadMyContext()
+        { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { if (sig === rangeSig()) businessMetrics.value = d } })
+      if (sig === rangeSig()) businessMetrics.value = data
+      await Promise.all([loadMyContextOverview(refresh), loadMySessions(refresh)])
+    } else {
+      const needs = sectionNeeds(opsTab.value, opsSection.value)
+      await Promise.all(needs.map((key) => SECTION_LOADERS[key]?.(refresh)))
     }
-    // 时间范围切换后同步刷新已选对话的统一视图
-    if (selSessionId.value) loadSessObs()
+    // 会话列表区间变化后同步刷新已选对话的统一视图（仅该子项可见时）
+    if (selSessionId.value && showSessions.value) loadSessObs()
   } catch (err) {
-    errorMsg.value = canOps.value ? (err.response?.data?.detail || err.message || '加载失败') : '个人使用概览加载失败，请稍后刷新重试。'
+    if (seq === sectionSeq) {
+      errorMsg.value = canOps.value ? (err.response?.data?.detail || err.message || '加载失败') : '个人使用概览加载失败，请稍后刷新重试。'
+    }
   } finally {
-    loading.value = false
+    if (seq === sectionSeq) {
+      loading.value = false
+      sectionReady.value = true
+    }
   }
 }
 
-// 当前用户上下文窗口 + 记忆模块概览：仅登录用户可见，加载失败不阻断其余面板
-async function loadMyContext() {
-  if (!auth.isAuthenticated || auth.isGuest) { myContext.value = null; mySessions.value = []; return }
-  try {
-    const res = await getMyContextOverview(days.value, rangeMode.value)
-    myContext.value = res.data
-  } catch {
-    myContext.value = null
+// 顶部「刷新当前项」：自加载面板走组件真实刷新入口，其余强制重取当前子项所需资源
+function refreshCurrent() {
+  if (loading.value) return
+  if (canOps.value) {
+    if (opsTab.value === 'logs') return logsRef.value?.reload?.()
+    if (opsTab.value === 'dashboard' && opsSection.value === 'trend') return dashboardRef.value?.refresh?.()
+    if (opsTab.value === 'metrics' && opsSection.value === 'alerts') return alertsRef.value?.load?.()
+    if (opsTab.value === 'metrics' && opsSection.value === 'cache') return cacheRef.value?.load?.(true)
   }
-  // 会话列表：统一会话视图的选择器数据源，拉取失败不阻断主面板
+  return loadSection(1)
+}
+
+// KeepAlive 回页：重验当前子项（缓存新鲜时直接命中，不发请求）；首次激活由 onMounted 负责
+let activatedOnce = false
+onActivated(() => {
+  if (!activatedOnce) { activatedOnce = true; return }
+  loadSection(0).catch(() => {})
+})
+
+// 当前用户上下文窗口概览：仅登录用户可见，加载失败不阻断其余面板
+async function loadMyContextOverview(refresh = 0) {
+  if (!auth.isAuthenticated || auth.isGuest) { myContext.value = null; return }
+  const sig = rangeSig()
   try {
-    const res = await getMyContextSessions(days.value, 20, rangeMode.value)
-    mySessions.value = res.data.sessions || []
+    const data = await queryCache.cachedGet('sessions',
+      { kind: 'my-context', days: days.value, range: rangeMode.value },
+      async () => (await getMyContextOverview(days.value, rangeMode.value)).data,
+      { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { if (sig === rangeSig()) myContext.value = d } })
+    if (sig === rangeSig()) myContext.value = data
   } catch {
-    mySessions.value = []
+    if (sig === rangeSig()) myContext.value = null
+  }
+}
+
+// 会话列表：对话维度视图的选择器数据源，拉取失败不阻断主面板
+async function loadMySessions(refresh = 0) {
+  if (!auth.isAuthenticated || auth.isGuest) { mySessions.value = []; return }
+  const sig = rangeSig()
+  try {
+    const data = await queryCache.cachedGet('sessions',
+      { kind: 'my-sessions', days: days.value, range: rangeMode.value, limit: 20 },
+      async () => (await getMyContextSessions(days.value, 20, rangeMode.value)).data,
+      { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { if (sig === rangeSig()) mySessions.value = d.sessions || [] } })
+    if (sig === rangeSig()) mySessions.value = data.sessions || []
+  } catch {
+    if (sig === rangeSig()) mySessions.value = []
   }
 }
 
 async function loadMetrics(refresh = 0) {
   if (!canOps.value) return
+  const sig = rangeSig()
   const data = await queryCache.cachedGet('usage',
     { kind: 'metrics', days: days.value, range: rangeMode.value },
     async () => (await getObservabilityMetrics(days.value, rangeMode.value, refresh)).data,
-    { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { metrics.value = d } })
-  metrics.value = data
+    { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { if (sig === rangeSig()) metrics.value = d } })
+  if (sig === rangeSig()) metrics.value = data
 }
 
-async function loadSkillReviews() {
+async function loadSkillReviews(refresh = 0) {
   if (!canOps.value) return
   try {
     const data = await queryCache.cachedGet('skills', { kind: 'reviews', limit: 50 },
       async () => (await getSkillReviews(50)).data,
-      { ttl: TTL_MONITOR, onRevalidate: (d) => { skillReviews.value = d } })
+      { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { skillReviews.value = d } })
     skillReviews.value = data
   } catch {
     skillReviews.value = null  // 预审面板加载失败不阻断其余指标
@@ -1329,42 +1473,45 @@ function reviewRiskLabel(risk) {
 // Tool Routing 调用链分析（req2）：加载失败不阻断其余面板
 async function loadToolRouting(refresh = 0) {
   if (!canOps.value) return
+  const sig = rangeSig()
   try {
     const data = await queryCache.cachedGet('usage',
       { kind: 'tool-routing', days: days.value, range: rangeMode.value },
       async () => (await getToolRoutingMetrics(days.value, rangeMode.value, refresh)).data,
-      { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { toolRouting.value = d } })
-    toolRouting.value = data
+      { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { if (sig === rangeSig()) toolRouting.value = d } })
+    if (sig === rangeSig()) toolRouting.value = data
   } catch {
-    toolRouting.value = null
+    if (sig === rangeSig()) toolRouting.value = null
   }
 }
 
 // 指标监控四方面聚合（质量/安全/业务）：加载失败不阻断其余面板
 async function loadMonitor(refresh = 0) {
   if (!canOps.value) return
+  const sig = rangeSig()
   try {
     const data = await queryCache.cachedGet('usage',
       { kind: 'monitor', days: days.value, range: rangeMode.value },
       async () => (await getObsMonitor(days.value, rangeMode.value, refresh)).data,
-      { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { monitor.value = d } })
-    monitor.value = data
+      { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { if (sig === rangeSig()) monitor.value = d } })
+    if (sig === rangeSig()) monitor.value = data
   } catch {
-    monitor.value = null
+    if (sig === rangeSig()) monitor.value = null
   }
 }
 
 // 按 trace 聚合的工具调用链：加载失败不阻断其余面板
 async function loadToolChains(refresh = 0) {
   if (!canOps.value) return
+  const sig = rangeSig()
   try {
     const data = await queryCache.cachedGet('usage',
       { kind: 'tool-chains', days: days.value, range: rangeMode.value, limit: 50 },
       async () => (await getObsToolChains(days.value, rangeMode.value, 50, refresh)).data,
-      { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { toolChains.value = d.items || [] } })
-    toolChains.value = data.items || []
+      { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { if (sig === rangeSig()) toolChains.value = d.items || [] } })
+    if (sig === rangeSig()) toolChains.value = data.items || []
   } catch {
-    toolChains.value = []
+    if (sig === rangeSig()) toolChains.value = []
   }
 }
 
@@ -1376,12 +1523,12 @@ const latestEvalText = computed(() => {
 })
 
 // 能力缺口沉淀建议（需求6）：加载失败不阻断其余面板
-async function loadSediment() {
+async function loadSediment(refresh = 0) {
   if (!canOps.value) return
   try {
     const data = await queryCache.cachedGet('usage', { kind: 'sediment', days: 30, min: 3 },
       async () => (await getSedimentSuggestions(30, 3)).data,
-      { ttl: TTL_MONITOR, onRevalidate: (d) => { sediment.value = d } })
+      { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { sediment.value = d } })
     sediment.value = data
   } catch {
     sediment.value = null
@@ -1529,8 +1676,10 @@ function goDrillPage(dir) {
   if (next !== drill.value.page) openDrill(drill.value.type, drill.value.label, next)
 }
 
-async function loadTraces() {
+async function loadTraces(refresh = 0) {
   if (!canOps.value) return
+  // 参数快照 + 序号：快速切筛选/翻页时旧响应不覆盖新列表
+  const requestId = ++tracesRequestId
   loadingTraces.value = true
   try {
     const params = {
@@ -1541,11 +1690,12 @@ async function loadTraces() {
     }
     const data = await queryCache.cachedGet('usage', { kind: 'traces', ...params },
       async () => (await getObservabilityTraces(params)).data,
-      { ttl: TTL_MONITOR, onRevalidate: (d) => { traces.value = d.items || []; total.value = d.total || 0 } })
+      { ttl: TTL_MONITOR, force: refresh === 1, onRevalidate: (d) => { if (requestId === tracesRequestId) { traces.value = d.items || []; total.value = d.total || 0 } } })
+    if (requestId !== tracesRequestId) return
     traces.value = data.items || []
     total.value = data.total || 0
   } finally {
-    loadingTraces.value = false
+    if (requestId === tracesRequestId) loadingTraces.value = false
   }
 }
 
@@ -1553,7 +1703,7 @@ function changeRange(mode, d) {
   if (loading.value) return
   rangeMode.value = mode
   if (mode === 'days' && d) days.value = d
-  loadAll(1)
+  loadSection(1)
 }
 
 function page(dir) {
@@ -1749,12 +1899,14 @@ function dayTipLines(row) {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
-  margin: 0 0 14px;
+  margin: 12px 32px 0;
   padding: 4px;
   background: var(--color-bg-soft, rgba(0, 0, 0, 0.03));
   border: 1px solid var(--color-border, #e5ddd0);
   border-radius: 10px;
   width: fit-content;
+  max-width: calc(100% - 64px);
+  flex-shrink: 0;
 }
 .ops-tab {
   border: none;
@@ -1772,50 +1924,21 @@ function dayTipLines(row) {
   background: var(--color-text, #3d3428);
   color: #fff;
 }
-.trace-subtabs {
-  display: flex;
-  gap: 4px;
-  margin: 0 0 14px;
-  border-bottom: 1px solid var(--color-border, #e5ddd0);
-  padding-bottom: 0;
-}
-.trace-subtab {
-  border: none;
-  background: transparent;
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-text-soft, #6b5d4f);
-  padding: 8px 16px;
-  border-bottom: 2px solid transparent;
-  margin-bottom: -1px;
-  transition: color 0.15s;
-}
-.trace-subtab:hover { color: var(--color-accent, #c98a4b); }
-.trace-subtab.active {
-  color: var(--color-accent, #c98a4b);
-  border-bottom-color: var(--color-accent, #c98a4b);
-}
-.aspect-title {
-  margin: 18px 0 10px;
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--color-text-soft, #6b5d4f);
-  border-left: 3px solid var(--color-accent, #c98a4b);
-  padding-left: 8px;
-}
+/* ---- 三分区骨架：标题/区域1 固定，区域2 子导航，区域3 承担主内容滚动 ---- */
 .obs-view {
-  /* 父容器 .main-content 为 100vh + overflow:hidden，页面需自身承担滚动 */
+  /* 父容器 .main-content / .console-main 为 100% + overflow:hidden，页面需自身承担滚动 */
   height: 100%;
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background: var(--color-bg);
 }
 
 .obs-header {
   background: linear-gradient(135deg, #faf8f5, #f3efe9);
   border-bottom: 1px solid var(--color-border);
-  padding: 28px 32px 22px;
+  padding: 16px 32px 14px;
+  flex-shrink: 0;
 }
 
 .header-inner {
@@ -1877,13 +2000,93 @@ function dayTipLines(row) {
   font-weight: 600;
 }
 
-.obs-body {
+/* 区域2 + 区域3：左子导航固定宽，右侧详情占剩余宽度并独立滚动 */
+.obs-workspace {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
   max-width: 1200px;
   margin: 0 auto;
-  padding: 20px 32px 48px;
+  padding: 16px 32px 24px;
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: 192px minmax(0, 1fr);
+  /* 显式行高：详情列必须被约束在可视高度内才会自身滚动（auto 行会被内容撑破） */
+  grid-template-rows: minmax(0, 1fr);
+  gap: 16px;
+}
+.obs-workspace.personal { grid-template-columns: minmax(0, 1fr); }
+
+.obs-subnav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-self: start;
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto;
+  padding: 8px;
+  box-sizing: border-box;
+  background: var(--color-bg-soft, rgba(0, 0, 0, 0.02));
+  border: 1px solid var(--color-border, #e5ddd0);
+  border-radius: 12px;
+}
+.obs-subitem {
+  border: none;
+  border-left: 3px solid transparent;
+  background: transparent;
+  text-align: left;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-text-soft, #6b5d4f);
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.obs-subitem:hover { background: rgba(201, 138, 75, 0.08); color: var(--color-text, #3d3428); }
+.obs-subitem.active {
+  background: var(--color-primary-light, #f6e7d4);
+  border-left-color: var(--color-accent, #c98a4b);
+  color: var(--color-primary, #b4652a);
+  font-weight: 700;
+}
+
+.obs-detail {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 16px;
+  padding-right: 4px;
+}
+/* 纵向 flex 的子块默认会被压缩到容器高度内（scrollHeight==clientHeight 就滚不动），
+   必须保持自然高度，超出部分才交给详情区自身滚动 */
+.obs-detail > * { flex-shrink: 0; }
+/* 宽表格局部横滚，不撑宽整个页面 */
+.obs-detail .panel { overflow-x: auto; }
+
+.detail-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 2px 0 10px;
+  background: var(--color-bg);
+  border-bottom: 1px solid var(--color-border, #e5ddd0);
+}
+.detail-crumb {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--color-text, #3d3428);
+  border-left: 3px solid var(--color-accent, #c98a4b);
+  padding-left: 8px;
 }
 
 .cards.business-cards { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
@@ -1971,6 +2174,31 @@ function dayTipLines(row) {
   .two-col {
     grid-template-columns: 1fr;
   }
+  /* 窄屏：区域2 变为区域1 下方的横向可滚动子项导航 */
+  .obs-header { padding: 14px 16px 12px; }
+  .ops-tabs { margin: 10px 16px 0; max-width: calc(100% - 32px); }
+  .obs-workspace {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    padding: 12px 16px 20px;
+    gap: 10px;
+  }
+  /* 个人视图没有区域2，详情独占唯一行，避免落进 auto 行被内容撑破 */
+  .obs-workspace.personal { grid-template-rows: minmax(0, 1fr); }
+  .obs-subnav {
+    flex-direction: row;
+    align-self: stretch;
+    max-height: none;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .obs-subitem {
+    border-left: none;
+    border-bottom: 3px solid transparent;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .obs-subitem.active { border-bottom-color: var(--color-accent, #c98a4b); }
 }
 
 /* ---- 趋势图 ---- */

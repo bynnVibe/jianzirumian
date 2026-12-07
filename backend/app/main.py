@@ -199,6 +199,7 @@ async def lifespan(app: FastAPI):
     # 评测体系升级：Agent 在线 trace 采样评测周期任务（无参考指标回流）
     try:
         from app.services import agent_eval
+        agent_eval.recover_interrupted_runs()  # 残留运行标记 interrupted，不自动重跑付费调用
         agent_eval.start_periodic()
     except Exception as e:
         logger.warning("Agent 在线评测周期任务启动失败: %s", e)

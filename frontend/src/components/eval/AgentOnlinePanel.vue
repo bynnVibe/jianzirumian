@@ -9,10 +9,35 @@
       </select>
       <button class="btn btn-outline sm" :disabled="loading" @click="load(true)">刷新</button>
       <span class="ao-note">
-        在线模式：后台按 {{ sampleRateText }} 采样率对已结束的 chat Agent 轨迹自动评测（单轮上限 5 条），
-        无参考六指标评分，质量均分回流可观测性并参与告警。共 {{ total }} 条样本，文本已脱敏。
+        在线模式：后台按 {{ config ? (config.sample_rate * 100).toFixed(0) + '%' : '—' }} 采样率对已结束的 chat Agent 轨迹自动评测（单轮上限 {{ config?.max_per_round ?? '—' }} 条），
+        无参考过程指标评分，质量均分回流可观测性并参与告警。列表/总数/聚合共用同一时间窗。共 {{ total }} 条样本，文本已脱敏。
       </span>
     </div>
+
+    <!-- ============ 采样配置（服务端真实口径） ============ -->
+    <section class="ao-card">
+      <div class="ao-card-head">
+        <h3>采样配置</h3>
+        <span class="ao-card-sub">展示与执行同一口径；重新启用从当前时间生效，不回扫历史产生费用</span>
+      </div>
+      <div v-if="config" class="config-row">
+        <label class="check-line">
+          <input type="checkbox" v-model="cfgForm.enabled" /> 启用在线采样
+        </label>
+        <label class="field cfg-field">
+          <span class="field-label">采样率（0~1）</span>
+          <input class="input" type="number" step="0.05" min="0" max="1" v-model.number="cfgForm.sampleRate" />
+        </label>
+        <label class="field cfg-field">
+          <span class="field-label">单轮上限（1~50）</span>
+          <input class="input" type="number" min="1" max="50" v-model.number="cfgForm.maxPerRound" />
+        </label>
+        <span class="cfg-meta">轮询间隔 {{ config.interval_seconds }}s<span v-if="config.since"> · 启用生效自 {{ config.since.slice(0, 16) }}</span></span>
+        <button class="btn btn-primary sm" :disabled="savingConfig" @click="saveConfig">{{ savingConfig ? '保存中…' : '保存配置' }}</button>
+      </div>
+      <div v-else class="mini-loading">加载配置中…</div>
+      <p class="cfg-note">在线无人工标准：正确性 / 标准召回等参考类指标记 NA，不声称完成；仅过程与安全类指标可评，不与离线黄金集通过率混算。</p>
+    </section>
 
     <!-- ============ 聚合卡 ============ -->
     <div v-if="agg" class="monitor-metrics">
@@ -87,8 +112,8 @@
     <table v-else class="data-table ao-table">
       <thead>
         <tr>
-          <th>时间</th><th>Trace</th><th style="width:34%">输入（脱敏）</th>
-          <th>任务完成</th><th>工具正确</th><th>步骤效率</th><th>轨迹评分</th><th>状态</th>
+          <th>时间</th><th>Trace</th><th style="width:30%">输入（脱敏）</th>
+          <th>任务完成</th><th>工具正确</th><th>步骤效率</th><th>轨迹评分</th><th>门禁</th><th>状态</th>
         </tr>
       </thead>
       <tbody>
@@ -101,10 +126,11 @@
             <td><span class="score" :class="scoreCls(row.tool_correctness)">{{ pct(row.tool_correctness) }}</span></td>
             <td><span class="score" :class="scoreCls(row.step_efficiency)">{{ pct(row.step_efficiency) }}</span></td>
             <td><span class="score" :class="scoreCls(row.trajectory_judge)">{{ pct(row.trajectory_judge) }}</span></td>
+            <td><span v-if="row.gate" class="gate-chip" :class="gateCls(row.gate.verdict)">{{ row.gate.verdict }}</span><span v-else class="muted">—</span></td>
             <td><span class="status-pill sm" :class="row.status === 'ok' ? 'finished' : 'failed'">{{ row.status === 'ok' ? '成功' : '跳过/错误' }}</span></td>
           </tr>
           <tr v-if="expanded.has(row.id)" class="expand-row">
-            <td colspan="8">
+            <td colspan="9">
               <div class="expand-inner">
                 <div class="d-block">
                   <span class="d-title">工具序列（{{ (row.tools_called || []).length }}）</span>
@@ -119,8 +145,41 @@
                   <span class="d-title">回答摘要（脱敏）</span>
                   <div class="answer-box">{{ row.answer || '(空)' }}</div>
                 </div>
+                <div v-if="row.metrics && row.metrics.length" class="d-block">
+                  <span class="d-title">动态指标（自动分 + 人工校准双口径；NA=在线不可评）</span>
+                  <table class="metric-table">
+                    <thead><tr><th>指标</th><th>自动分</th><th>校准分</th><th>状态</th><th style="width:52px"></th></tr></thead>
+                    <tbody>
+                      <tr v-for="m in row.metrics" :key="m.metric">
+                        <td :title="m.detail?.reason || ''">{{ metricLabel(m.metric) }}</td>
+                        <td><span class="score" :class="scoreCls(m.score)">{{ fmtScore(m.score) }}</span></td>
+                        <td>
+                          <span class="score" :class="scoreCls(m.calibrated_score)">{{ fmtScore(m.calibrated_score) }}</span>
+                          <span v-if="m.reviewed" class="reviewed-mark" :title="m.review_reason">人工</span>
+                        </td>
+                        <td><span class="state-chip" :class="'ms-' + m.state">{{ m.state }}</span></td>
+                        <td><button v-if="m.state === 'OK'" class="btn btn-ghost xs" @click="openReview(row, m)">复核</button></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div v-if="row.evidence && row.evidence.length" class="d-block">
+                  <span class="d-title">结构化证据（受限/完整标识）</span>
+                  <details v-for="ev in row.evidence" :key="ev.id" class="evidence-item">
+                    <summary>{{ ev.kind }}<span v-if="ev.truncated" class="trunc-mark">受限 · 已裁剪</span><span v-else class="full-mark">完整</span></summary>
+                    <pre class="evidence-json">{{ JSON.stringify(ev.payload, null, 2) }}</pre>
+                  </details>
+                </div>
+                <div v-if="row.reviews && row.reviews.length" class="d-block">
+                  <span class="d-title">人工复核记录（追加式，不覆盖首次结果）</span>
+                  <div v-for="rv in row.reviews" :key="rv.id" class="review-line">
+                    <b>{{ metricLabel(rv.metric) }}</b> {{ fmtScore(rv.old_score) }} → {{ fmtScore(rv.new_score) }}
+                    <span class="muted">· {{ rv.reviewer }} · {{ rv.created_at }}</span>
+                    <div class="review-reason">{{ rv.reason }}</div>
+                  </div>
+                </div>
                 <div class="d-block">
-                  <span class="d-title">六指标</span>
+                  <span class="d-title">兼容六指标（旧固定列）</span>
                   <div class="rc-scores">
                     <span v-for="m in METRICS" :key="m.key" class="rc-score" :title="m.layer">
                       <em>{{ m.label }}</em>
@@ -149,12 +208,36 @@
       <span class="ao-page-text">{{ offset + 1 }}–{{ Math.min(offset + items.length, total) }} / {{ total }}</span>
       <button class="btn btn-outline sm" :disabled="offset + items.length >= total || loading" @click="page(1)">下一页</button>
     </div>
+
+    <!-- ============ 人工复核弹窗 ============ -->
+    <div v-if="reviewModal.open" class="modal-overlay" @click.self="reviewModal.open = false">
+      <div class="modal-box">
+        <h3 class="modal-title">人工复核 · {{ metricLabel(reviewModal.metric) }}</h3>
+        <p class="modal-sub">自动分 {{ fmtScore(reviewModal.oldScore) }}。复核为追加记录，不覆盖首次在线结果；缺测/错误指标不可改分。</p>
+        <label class="field">
+          <span class="field-label">校准分（0~1）<em>*</em></span>
+          <input class="input" type="number" step="0.01" min="0" max="1" v-model.number="reviewModal.score" />
+        </label>
+        <label class="field">
+          <span class="field-label">理由 <em>*</em></span>
+          <textarea class="input textarea" v-model="reviewModal.reason" rows="3"></textarea>
+        </label>
+        <p v-if="reviewModal.error" class="inline-error">{{ reviewModal.error }}</p>
+        <div class="modal-actions">
+          <button class="btn btn-outline" @click="reviewModal.open = false">取消</button>
+          <button class="btn btn-primary" :disabled="reviewSaving" @click="submitReview">{{ reviewSaving ? '提交中…' : '提交复核' }}</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
-import { getAgentOnlineEval, evaluateAgentTrace } from '@/api'
+import {
+  getAgentOnlineEval, evaluateAgentTrace, getAgentOnlineConfig, updateAgentOnlineConfig,
+  addAgentReview, getAgentMetricRegistry,
+} from '@/api'
 
 const MATCH_MODES = [
   { key: 'superset', label: '超集（实际⊇期望）' },
@@ -172,7 +255,6 @@ const METRICS = [
   { key: 'trajectory_judge', label: '轨迹评分', layer: 'AgentEvals 整体轨迹 judge' },
 ]
 const PAGE_SIZE = 50
-const sampleRateText = '10%'
 
 const days = ref(7)
 const agg = ref(null)
@@ -183,11 +265,62 @@ const loading = ref(false)
 const errorMsg = ref('')
 const expanded = ref(new Set())
 
+const config = ref(null)
+const cfgForm = reactive({ enabled: true, sampleRate: 0.1, maxPerRound: 5 })
+const savingConfig = ref(false)
+const registry = ref({})
+const reviewModal = reactive({ open: false, ownerId: '', metric: '', oldScore: null, score: null, reason: '', error: '' })
+const reviewSaving = ref(false)
+
 const manualForm = reactive({ traceId: '', tools: '', matchMode: 'superset', argsMatch: false })
 const manualResult = ref(null)
 const evaluating = ref(false)
 
-onMounted(() => load(true))
+onMounted(async () => {
+  load(true)
+  try {
+    const [cfgRes, regRes] = await Promise.all([getAgentOnlineConfig(), getAgentMetricRegistry()])
+    config.value = cfgRes.data.config || null
+    if (config.value) {
+      cfgForm.enabled = !!config.value.enabled
+      cfgForm.sampleRate = config.value.sample_rate
+      cfgForm.maxPerRound = config.value.max_per_round
+    }
+    registry.value = regRes.data.registry || {}
+  } catch (e) { errorMsg.value = errMsg(e, '加载采样配置失败') }
+})
+
+async function saveConfig() {
+  savingConfig.value = true
+  errorMsg.value = ''
+  try {
+    const res = await updateAgentOnlineConfig({
+      enabled: cfgForm.enabled, sampleRate: cfgForm.sampleRate, maxPerRound: cfgForm.maxPerRound,
+    })
+    config.value = res.data.config || null
+  } catch (e) { errorMsg.value = errMsg(e, '保存配置失败') }
+  finally { savingConfig.value = false }
+}
+
+function metricLabel(key) { return registry.value[key]?.label || key }
+function fmtScore(v) { return v == null ? '—' : Number(v).toFixed(2) }
+function gateCls(v) { return { PASS: 'good', FAIL: 'bad', INCONCLUSIVE: 'mid' }[v] || 'na' }
+
+function openReview(row, m) {
+  Object.assign(reviewModal, { open: true, ownerId: row.id, metric: m.metric,
+    oldScore: m.score, score: m.calibrated_score ?? m.score, reason: '', error: '' })
+}
+async function submitReview() {
+  reviewSaving.value = true
+  reviewModal.error = ''
+  try {
+    await addAgentReview({ ownerKind: 'agent_online', ownerId: reviewModal.ownerId,
+      metric: reviewModal.metric, newScore: reviewModal.score, reason: reviewModal.reason })
+    reviewModal.open = false
+    await load()
+  } catch (e) { reviewModal.error = errMsg(e, '复核提交失败') }
+  finally { reviewSaving.value = false }
+}
 
 function errMsg(e, fallback) {
   return e?.response?.data?.message || e?.response?.data?.detail || e?.message || fallback
@@ -355,6 +488,45 @@ function scoreCls(v) {
 
 .ao-pager { display: flex; align-items: center; justify-content: center; gap: 12px; }
 .ao-page-text { font-size: 12px; color: var(--color-text-secondary); font-variant-numeric: tabular-nums; }
+
+/* ---- 采样配置 ---- */
+.config-row { display: flex; align-items: flex-end; gap: 14px; flex-wrap: wrap; }
+.check-line { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; cursor: pointer; padding-bottom: 9px; }
+.check-line input { accent-color: var(--color-primary); }
+.cfg-field { width: 130px; }
+.cfg-meta { font-size: 11.5px; color: var(--color-text-secondary); padding-bottom: 9px; }
+.cfg-note { margin: 10px 0 0; font-size: 11.5px; color: var(--color-text-secondary); line-height: 1.55; }
+
+/* ---- 门禁 / 动态指标 / 证据 / 复核 ---- */
+.gate-chip { font-size: 11px; font-weight: 700; padding: 2px 9px; border-radius: 6px; white-space: nowrap; }
+.gate-chip.good { background: #e6f4ea; color: #2e7d46; }
+.gate-chip.bad { background: #fdecea; color: #c0392b; }
+.gate-chip.mid { background: #fdf0d8; color: #b5822a; }
+.gate-chip.na { background: #ede6dc; color: var(--color-text-secondary); }
+.metric-table { width: 100%; border-collapse: collapse; font-size: 12px; background: #fff; border: 1px solid var(--color-border); border-radius: 8px; }
+.metric-table th, .metric-table td { padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--color-border); }
+.metric-table th { font-weight: 600; color: var(--color-text-secondary); font-size: 11px; background: rgba(0,0,0,0.02); }
+.metric-table tbody tr:last-child td { border-bottom: none; }
+.state-chip { font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 6px; background: #ede6dc; color: var(--color-text-secondary); }
+.state-chip.ms-OK { background: #e6f4ea; color: #2e7d46; }
+.state-chip.ms-NA { background: #f0e7da; color: #8a6d4b; }
+.state-chip.ms-ERROR, .state-chip.ms-MISSING_INPUT { background: #fdecea; color: #c0392b; }
+.reviewed-mark { font-size: 10px; background: #e3edfd; color: #1d4ed8; border-radius: 5px; padding: 0 5px; margin-left: 4px; }
+.evidence-item { border: 1px solid var(--color-border); border-radius: 8px; padding: 6px 10px; font-size: 12px; background: #fff; }
+.evidence-item summary { cursor: pointer; font-weight: 600; color: var(--color-text-secondary); }
+.trunc-mark { font-size: 10px; background: #fdf0d8; color: #b5822a; border-radius: 5px; padding: 0 5px; margin-left: 6px; }
+.full-mark { font-size: 10px; background: #e6f4ea; color: #2e7d46; border-radius: 5px; padding: 0 5px; margin-left: 6px; }
+.evidence-json { margin: 6px 0 0; font-size: 11px; line-height: 1.5; max-height: 240px; overflow: auto; background: #faf7f2; border-radius: 6px; padding: 8px; white-space: pre-wrap; word-break: break-all; }
+.review-line { font-size: 12px; line-height: 1.55; border-left: 3px solid #e3edfd; padding-left: 9px; }
+.review-reason { color: var(--color-text-secondary); font-size: 11.5px; }
+
+/* ---- 复核弹窗 ---- */
+.modal-overlay { position: fixed; inset: 0; background: rgba(45,42,36,0.4); display: flex; align-items: center; justify-content: center; z-index: 110; }
+.modal-box { width: 440px; max-width: 92vw; background: #fff; border-radius: 16px; padding: 22px 24px; box-shadow: 0 16px 48px rgba(0,0,0,0.2); display: flex; flex-direction: column; gap: 12px; }
+.modal-title { font-size: 16px; font-weight: 700; margin: 0; }
+.modal-sub { margin: -4px 0 0; font-size: 12px; color: var(--color-text-secondary); line-height: 1.55; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.textarea { resize: vertical; line-height: 1.55; }
 
 .input { width: 100%; padding: 9px 11px; font-size: 13px; border: 1px solid var(--color-border); border-radius: 9px; background: #fffdfa; color: var(--color-text); outline: none; font-family: inherit; box-sizing: border-box; }
 .input:focus { border-color: var(--color-primary); background: #fff; }

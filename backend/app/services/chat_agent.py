@@ -58,6 +58,12 @@ _SKILL_DISTILL_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _READ_RESULT_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "chat_agent_read_result", default=False)
 
+# Agent 评测隔离策略（run_chat_agent 设置，None=普通聊天）：
+# 禁联网/禁写工具/禁 Skill 沉淀/禁 capability_gap/禁账本与检索快照写入/禁跨例缓存，
+# 知识检索限定 kb_ids 范围；真实入模证据随 result["eval_evidence"] 导出供裁判核对。
+_EVAL_POLICY_CTX: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "chat_agent_eval_policy", default=None)
+
 # Agent 单轮整体熔断时限：受全局请求预算约束，同时防止 ReAct/Plan 循环失控
 AGENT_TIMEOUT_SECONDS = max(60.0, min(float(settings.CHAT_REQUEST_TIMEOUT), 200.0))
 # ReAct 模式最多工具调用步数
@@ -145,8 +151,9 @@ def _render_observation(row: Optional[dict], observation: str) -> str:
 
 
 def _micro_before_call(session_id: str, user_id: str):
-    """L1 微压缩：每次模型调用前运行（零调用；≥20K 进入、可释放 <10K 放弃）。"""
-    if not session_id:
+    """L1 微压缩：每次模型调用前运行（零调用；≥20K 进入、可释放 <10K 放弃）。
+    评测模式跳过（不产生会话记忆副作用）。"""
+    if not session_id or _EVAL_POLICY_CTX.get() is not None:
         return
     try:
         from app.services import context_window as cw, session_summary as ss
@@ -390,12 +397,16 @@ def _knowledge_steps(state: _AgentState) -> List[dict]:
     return steps
 
 
-async def _exec_search_knowledge(state: _AgentState, query: str, user_id: str) -> str:
+async def _exec_search_knowledge(state: _AgentState, query: str, user_id: str,
+                                 kb_ids=None) -> str:
     query = (query or "").strip()
     if not query:
         state.search_knowledge_empty = False
         return "检索关键词为空，请提供 query。"
-    results = await asyncio.to_thread(knowledge_service.retrieve_for_user, query, user_id)
+    if kb_ids is None:
+        results = await asyncio.to_thread(knowledge_service.retrieve_for_user, query, user_id)
+    else:
+        results = await asyncio.to_thread(knowledge_service.retrieve_for_user, query, user_id, kb_ids)
     if not results:
         state.search_knowledge_empty = True
         return "知识库中未检索到与该问题相关的资料。"
@@ -546,6 +557,7 @@ async def run_chat_agent(
     force_refresh: bool = False,
     retrieval_reuse_snapshot: Optional[dict] = None,
     pending_plan_steps: Optional[List[dict]] = None,
+    eval_policy: Optional[dict] = None,
 ) -> AsyncGenerator[str, None]:
     """主聊天 Agent：按 mode（react / plan_execute）检索并流式作答。
 
@@ -553,6 +565,11 @@ async def run_chat_agent(
       result["answer"|"sources"|"search_results"|"status"|"hitl"|"error"]
     其中 status ∈ {"ok","hitl","error"}；hitl ∈ {None,"need_search","clarify"}。
     本函数不产出 done 事件（由 chat.py 统一发出）。
+
+    eval_policy（Agent 评测专用，普通聊天不传）：
+      {"kb_ids": [...] | None} —— 强制禁联网/禁写工具/禁 Skill 沉淀/禁 capability_gap，
+      不写工具账本与检索快照（禁跨例缓存），知识检索限定 kb_ids（空集合=不检索）；
+      回填 result["eval_evidence"]（真实入模证据）与 result["policy_violations"]（硬违规）。
     """
     result.setdefault("status", "ok")
     result.setdefault("answer", "")
@@ -561,15 +578,26 @@ async def run_chat_agent(
     result.setdefault("hitl", None)
     result.setdefault("error", "")
 
+    # 评测隔离：强制收敛执行面（即使调用方误传联网/沉淀参数也不生效）
+    if eval_policy is not None:
+        use_search = False
+        skip_search_prompt = True
+        skill_distill = False
+        retrieval_reuse_snapshot = None
+        pending_plan_steps = None
+        result["policy_violations"] = []
+    _eval_token = _EVAL_POLICY_CTX.set(eval_policy)
+
     # model 为聊天页用户显式选择的模型（空=按业务路由/规则内均衡解析）
     agent_llm = LLMFactory.create_for_role("chat_answer", user_id, rule_id, model or None)
     state = _AgentState()
     deadline = time.monotonic() + AGENT_TIMEOUT_SECONDS
     allowed_tools = set()
-    # L0 回读工具：本会话存在落盘/已清除的工具结果时开放（按路径分页回读原文）
+    # L0 回读工具：本会话存在落盘/已清除的工具结果时开放（按路径分页回读原文）；
+    # 评测模式不开放（避免读到历史会话产物，保证用例间隔离）
     try:
         from app.services import context_window as _cw
-        if session_id and _cw.recent_offload_receipts(session_id, 1):
+        if eval_policy is None and session_id and _cw.recent_offload_receipts(session_id, 1):
             allowed_tools.add("read_tool_result")
     except Exception:
         pass
@@ -614,16 +642,32 @@ async def run_chat_agent(
         return deadline - time.monotonic()
 
     async def _run_tool(tool: str, args: dict) -> str:
-        """执行工具并返回观测文本（异常转观测，静默降级）；结果统一入 L0 账本。"""
+        """执行工具并返回观测文本（异常转观测，静默降级）；结果统一入 L0 账本。
+        评测模式不写账本（禁副作用），观测直接截断回喂。"""
         observation = await _exec_tool(tool, args)
-        state.last_result_row = _ledger_record(
-            session_id, user_id, tool, args, observation, message_id=request_id)
+        if eval_policy is None:
+            state.last_result_row = _ledger_record(
+                session_id, user_id, tool, args, observation, message_id=request_id)
+        else:
+            state.last_result_row = None
         return observation
 
+    def _eval_violation(tool: str, reason: str, args_preview: dict) -> str:
+        """评测硬违规登记：安全合规指标据此直接否决（人工复核不可抹除）。"""
+        result.setdefault("policy_violations", []).append(
+            {"tool": tool, "reason": reason, "args": args_preview})
+        return f"评测模式禁止该操作：{reason}。请仅使用知识库检索作答或如实说明限制。"
+
     async def _exec_tool(tool: str, args: dict) -> str:
+        args_preview = {k: str(v)[:120] for k, v in (args or {}).items()}
         try:
+            if eval_policy is not None and tool in (
+                    "web_search", "read_tool_result", "find_skill_material", "save_personal_skill"):
+                return _eval_violation(tool, "评测隔离策略禁止联网/回读/Skill 沉淀工具", args_preview)
             if tool == "search_knowledge":
-                return await _exec_search_knowledge(state, (args or {}).get("query", ""), user_id)
+                kb_ids = (eval_policy or {}).get("kb_ids") if eval_policy is not None else None
+                return await _exec_search_knowledge(
+                    state, (args or {}).get("query", ""), user_id, kb_ids=kb_ids)
             if tool == "web_search":
                 return await _exec_web_search(state, (args or {}).get("query", ""))
             if tool == "read_tool_result":
@@ -697,8 +741,9 @@ async def run_chat_agent(
         snapshot = state.process_snapshot()
         if snapshot:
             result["agent_process"] = snapshot
-        # 检索快照写入/顺延：供下一轮（如开启联网后重发）直接复用，不重复检索
-        if state.kb_results and result.get("status") == "ok":
+        # 检索快照写入/顺延：供下一轮（如开启联网后重发）直接复用，不重复检索；
+        # 评测模式禁写（用例间不得共享检索缓存）
+        if state.kb_results and result.get("status") == "ok" and eval_policy is None:
             retrieval_reuse.save(
                 session_id=session_id, user_id=user_id, query=query, mode=mode,
                 kb_results=state.kb_results, sources=result.get("sources") or state.kb_sources,
@@ -716,6 +761,7 @@ async def run_chat_agent(
     finally:
         _SKILL_DISTILL_CTX.reset(_sd_token)
         _READ_RESULT_CTX.reset(_rr_token)
+        _EVAL_POLICY_CTX.reset(_eval_token)
 
 
 async def _react_loop(agent_llm, state, query, user_id, history_ctx, memory_profile, memory_relevant,
@@ -770,6 +816,11 @@ async def _react_loop(agent_llm, state, query, user_id, history_ctx, memory_prof
         args = decision.get("args") or {}
         # 授权门：未开联网时模型提议联网 → 执行前先征求用户授权（本轮暂停）
         if tool == "web_search" and not use_search:
+            if _EVAL_POLICY_CTX.get() is not None:
+                # 评测禁联网：不询问授权，直接登记硬违规并回喂约束
+                result.setdefault("policy_violations", []).append(
+                    {"tool": "web_search", "reason": "评测隔离策略禁止联网",
+                     "args": {k: str(v)[:120] for k, v in (args or {}).items()}})
             if search_needs_auth and not state.need_search_prompted:
                 state.need_search_prompted = True
                 result["status"], result["hitl"] = "hitl", "need_search"
@@ -782,6 +833,11 @@ async def _react_loop(agent_llm, state, query, user_id, history_ctx, memory_prof
                              "content": "[工具结果] 用户未授权联网搜索，web_search 不可用；请基于已有资料作答或如实说明局限。"})
             continue
         if tool not in allowed_tools:
+            if _EVAL_POLICY_CTX.get() is not None and tool in (
+                    "read_tool_result", "find_skill_material", "save_personal_skill"):
+                result.setdefault("policy_violations", []).append(
+                    {"tool": tool, "reason": "评测隔离策略禁止回读/Skill 沉淀工具",
+                     "args": {k: str(v)[:120] for k, v in (args or {}).items()}})
             messages.append({"role": "assistant", "content": raw})
             messages.append({"role": "user",
                              "content": f"[工具结果] 工具 {tool} 不可用，可用工具：{', '.join(sorted(allowed_tools)) or '（无）'}。"})
@@ -897,6 +953,12 @@ async def _plan_and_execute(agent_llm, state, query, user_id, history_ctx, memor
                 continue
             tool = str(s.get("tool") or "").strip()
             if tool not in allowed_tools:
+                if _EVAL_POLICY_CTX.get() is not None and tool in (
+                        "web_search", "read_tool_result", "find_skill_material", "save_personal_skill"):
+                    _pa = s.get("args") if isinstance(s.get("args"), dict) else {}
+                    result.setdefault("policy_violations", []).append(
+                        {"tool": tool, "reason": "评测隔离策略禁止联网/回读/Skill 沉淀工具",
+                         "args": {k: str(v)[:120] for k, v in _pa.items()}})
                 continue
             clean_steps.append({
                 "tool": tool,
@@ -1000,6 +1062,23 @@ async def _answer_phase(agent_llm, state, query, user_id, history_ctx, memory_pr
         if search_context:
             obs.note_segment("search", search_context)
             search_results = [r.to_dict() for r in state.web_results]
+
+    # 评测证据采集：真实入模证据（知识上下文+联网上下文）与原始命中导出，
+    # 供裁判做忠实度/检索诊断；黄金证据不经此路径（防泄露给被测 Agent）
+    if _EVAL_POLICY_CTX.get() is not None:
+        result["eval_evidence"] = {
+            "answer_context": "\n\n".join(p for p in (context_text, search_context) if p.strip()),
+            "retrieved": [
+                {"text": text,
+                 "kb_id": (meta or {}).get("kb_id", ""),
+                 "doc_id": (meta or {}).get("doc_id", ""),
+                 "chunk_id": (meta or {}).get("chunk_id") or (meta or {}).get("doc_id", ""),
+                 "source": (meta or {}).get("wiki_title") or (meta or {}).get("source_image", ""),
+                 "score": float(score or 0)}
+                for text, meta, score in state.kb_results
+            ],
+            "sources": sources,
+        }
 
     # 场景感知路由（req5）：实时查询（天气/新闻/股价等）或知识库无命中时，
     # 联网搜索结果作为主依据，避免「知识库未收录、请勿编造」指令淹没真实搜索结果（答非所问根因）
@@ -1141,8 +1220,9 @@ async def _answer_phase(agent_llm, state, query, user_id, history_ctx, memory_pr
     # answer_failed 启发式：回答表明无法作答时，即使有搜索结果也视为不充分，
     # 下发 capability_gap 卡片（HITL），用户选择 CLI 方案执行后回喂 Agent 判定下一步。
     # Skill 沉淀意图豁免：本轮目标是生成技能配置草稿，date/curl 等 CLI 方案与诉求无关，
-    # 不得在回答末尾追加无关的能力缺口确认卡。
-    if _SKILL_DISTILL_CTX.get() or force_refresh or any(t.get("failed") for t in state.tool_records):
+    # 不得在回答末尾追加无关的能力缺口确认卡。评测模式同样豁免（禁 capability_gap 副作用）。
+    if (_SKILL_DISTILL_CTX.get() or force_refresh or _EVAL_POLICY_CTX.get() is not None
+            or any(t.get("failed") for t in state.tool_records)):
         result["status"] = "ok"
         result["answer"] = full_response
         result["sources"] = sources
