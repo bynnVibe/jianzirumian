@@ -2191,6 +2191,10 @@ def init_db(conn: sqlite3.Connection):
     migrate_cache_profile(conn)
     from app.core.cache_schema import migrate_v3 as migrate_cache_v3
     migrate_cache_v3(conn)
+    from app.core.cache_schema import migrate_v4 as migrate_cache_v4
+    migrate_cache_v4(conn)
+    from app.core.cache_schema import backfill_ingest_links
+    backfill_ingest_links(conn)
     from app.core.skill_schema import migrate as migrate_skills
     migrate_skills(conn)
     from app.core.gateway_tool_schema import migrate as migrate_gateway_tools

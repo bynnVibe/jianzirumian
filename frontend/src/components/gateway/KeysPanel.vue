@@ -1,24 +1,23 @@
 <template>
   <div class="panel">
-    <!-- ============ 子项：密钥与配额 ============ -->
-    <template v-if="section === 'list'">
-      <div class="panel-head">
-        <div class="panel-intro">
-          <h2>访问密钥 · 配额（下游鉴权）</h2>
-          <p>
-            为每个下游用户 / 应用生成独立的本地访问密钥（<code>sk-jzrm-...</code>），可设置 Token 与请求次数配额、限定可访问模型。
-            本页密钥仅供<strong>调用方接入本网关</strong>使用；上游厂商密钥在「上游管理」处维护，两者方向不同、互不通用。
-            <strong>明文密钥仅在创建时展示一次</strong>，请及时复制保存。
-          </p>
-        </div>
-        <button class="btn btn-primary" @click="openCreate">+ 生成密钥</button>
+    <!-- 密钥列表与系统内部密钥同屏呈现（单模块，不拆子项） -->
+    <div class="panel-head">
+      <div class="panel-intro">
+        <h2>访问密钥 · 配额（下游鉴权）</h2>
+        <p>
+          为每个下游用户 / 应用生成独立的本地访问密钥（<code>sk-jzrm-...</code>），可设置 Token 与请求次数配额、限定可访问模型。
+          本页密钥仅供<strong>调用方接入本网关</strong>使用；上游厂商密钥在「上游管理」处维护，两者方向不同、互不通用。
+          <strong>明文密钥仅在创建时展示一次</strong>，请及时复制保存。
+        </p>
       </div>
+      <button class="btn btn-primary" @click="openCreate">+ 生成密钥</button>
+    </div>
 
-      <p v-if="errorMsg" class="err-tip">{{ errorMsg }}</p>
-      <div v-if="loading" class="mini-loading">加载密钥中…</div>
-      <div v-else-if="!keys.length" class="mini-empty">还没有密钥。生成一个下游访问密钥以开始调用网关。</div>
+    <p v-if="errorMsg" class="err-tip">{{ errorMsg }}</p>
+    <div v-if="loading" class="mini-loading">加载密钥中…</div>
+    <div v-else-if="!keys.length" class="mini-empty">还没有密钥。生成一个下游访问密钥以开始调用网关。</div>
 
-      <div v-else class="table-scroll">
+    <div v-else class="table-scroll">
       <table class="key-table">
         <thead>
           <tr>
@@ -75,33 +74,30 @@
           </tr>
         </tbody>
       </table>
-      </div>
-    </template>
+    </div>
 
-    <!-- ============ 子项：系统内部密钥（只取内部元数据，不捆绑密钥列表） ============ -->
-    <template v-else-if="section === 'internal'">
-      <div class="internal-key-card">
-        <div class="ik-head">
-          <h3>🔧 系统内部调用密钥 · 配置过程</h3>
-          <button class="btn btn-ghost sm" :disabled="rotating" @click="onRotateInternal">{{ rotating ? '轮换中…' : '轮换密钥' }}</button>
-        </div>
-        <ol class="ik-steps">
-          <li><strong>自动创建</strong>：业务模块（聊天回答/意图改写/记忆抽取等）首次经网关出网时，<code>keys.ensure_internal_key()</code> 自动生成名为「系统内部调用」的密钥（无限配额、不限模型），无需手工配置；</li>
-          <li><strong>存储位置</strong>：明文存于 <code>gateway_settings</code> 表的 <code>internal_key</code> 字段（SQLite，本地信任边界，与上游 api_key 同级）；下方密钥表仅存哈希与前缀；</li>
-          <li><strong>携带方式</strong>：每次出网自动以 <code>Authorization: Bearer &lt;内部密钥&gt;</code> 访问本网关 <code>/v1/chat/completions</code>，日志审计中密钥名即「系统内部调用」，业务场景见展开链路的 role；</li>
-          <li><strong>自愈与轮换</strong>：密钥行被删除/禁用时下次出网自动重建；点「轮换密钥」生成新密钥并使旧密钥立即失效（新明文仅展示一次）。</li>
-        </ol>
-        <p v-if="internalError" class="err-tip">{{ internalError }}</p>
-        <div v-if="internalLoading" class="mini-loading">加载内部密钥元数据中…</div>
-        <div v-else-if="internalMeta.configured" class="ik-meta">
-          当前：前缀 <code class="mono">{{ internalMeta.prefix }}…</code>
-          · 状态 <strong :class="internalMeta.enabled ? 'ok' : 'bad'">{{ internalMeta.enabled ? '启用' : '已禁用（下次出网自动重建）' }}</strong>
-          · 创建 {{ internalMeta.created_at ? formatTime(internalMeta.created_at) : '-' }}
-          · 已用 {{ formatNum(internalMeta.request_count) }} 次 / {{ formatNum(internalMeta.token_used) }} Token
-        </div>
-        <div v-else class="ik-meta">当前：尚未生成（业务模块首次出网时自动创建并回显于此）</div>
+    <!-- 系统内部出网密钥：配置过程显性化卡片（独立加载/轮换，不与密钥列表互相阻塞） -->
+    <div class="internal-key-card">
+      <div class="ik-head">
+        <h3>🔧 系统内部调用密钥 · 配置过程</h3>
+        <button class="btn btn-ghost sm" :disabled="rotating" @click="onRotateInternal">{{ rotating ? '轮换中…' : '轮换密钥' }}</button>
       </div>
-    </template>
+      <ol class="ik-steps">
+        <li><strong>自动创建</strong>：业务模块（聊天回答/意图改写/记忆抽取等）首次经网关出网时，<code>keys.ensure_internal_key()</code> 自动生成名为「系统内部调用」的密钥（无限配额、不限模型），无需手工配置；</li>
+        <li><strong>存储位置</strong>：明文存于 <code>gateway_settings</code> 表的 <code>internal_key</code> 字段（SQLite，本地信任边界，与上游 api_key 同级）；上方密钥表仅存哈希与前缀；</li>
+        <li><strong>携带方式</strong>：每次出网自动以 <code>Authorization: Bearer &lt;内部密钥&gt;</code> 访问本网关 <code>/v1/chat/completions</code>，日志审计中密钥名即「系统内部调用」，业务场景见展开链路的 role；</li>
+        <li><strong>自愈与轮换</strong>：密钥行被删除/禁用时下次出网自动重建；点「轮换密钥」生成新密钥并使旧密钥立即失效（新明文仅展示一次）。</li>
+      </ol>
+      <p v-if="internalError" class="err-tip">{{ internalError }}</p>
+      <div v-if="internalLoading" class="mini-loading">加载内部密钥元数据中…</div>
+      <div v-else-if="internalMeta.configured" class="ik-meta">
+        当前：前缀 <code class="mono">{{ internalMeta.prefix }}…</code>
+        · 状态 <strong :class="internalMeta.enabled ? 'ok' : 'bad'">{{ internalMeta.enabled ? '启用' : '已禁用（下次出网自动重建）' }}</strong>
+        · 创建 {{ internalMeta.created_at ? formatTime(internalMeta.created_at) : '-' }}
+        · 已用 {{ formatNum(internalMeta.request_count) }} 次 / {{ formatNum(internalMeta.token_used) }} Token
+      </div>
+      <div v-else class="ik-meta">当前：尚未生成（业务模块首次出网时自动创建并回显于此）</div>
+    </div>
 
     <!-- 表单弹窗 -->
     <div v-if="showModal" class="modal-mask">
@@ -216,7 +212,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onActivated, onDeactivated, onUnmounted, inject, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onActivated, onDeactivated, onUnmounted, inject } from 'vue'
 import { useQueryCacheStore } from '@/stores/queryCache'
 import {
   listGatewayKeys, createGatewayKey, updateGatewayKey,
@@ -224,7 +220,8 @@ import {
   getGatewayInternalKey, rotateGatewayInternalKey, listUsers,
 } from '@/api'
 
-const props = defineProps({ section: { type: String, default: 'list' } })
+// section 仅为兼容父视图传参保留；密钥列表与内部密钥已合并同屏，不再按子项分支
+defineProps({ section: { type: String, default: 'list' } })
 const keys = ref([])
 const models = ref([])
 const users = ref([])
@@ -240,6 +237,8 @@ const rotating = ref(false)
 let active = true
 let loadSeq = 0
 let internalSeq = 0
+// KeepAlive 首次挂载时 onActivated 紧随 onMounted 触发；首次激活不重复取数
+let activatedOnce = false
 
 const showModal = ref(false)
 const editing = ref(null)
@@ -293,7 +292,7 @@ async function loadKeys(force = 0) {
   }
 }
 
-// 内部密钥元数据：独立接口，进入 internal 子项才加载
+// 内部密钥元数据：独立接口独立序号，与密钥列表同屏但互不阻塞
 async function loadInternal(force = 0) {
   const seq = ++internalSeq
   internalLoading.value = true
@@ -454,12 +453,10 @@ const gwSetWriting = inject('gwSetWriting', null)
 function setWriting(v) { if (gwSetWriting) gwSetWriting(v) }
 function discardForm() { showModal.value = false }
 
-// 按当前子项取数：list 只拉密钥列表，internal 只拉内部密钥元数据
-function loadCurrent(force = 0) { return props.section === 'internal' ? loadInternal(force) : loadKeys(force) }
+// 同屏取数：密钥列表与内部元数据并行加载，各自序号/错误隔离
+function loadCurrent(force = 0) { loadKeys(force); return loadInternal(force) }
 async function refresh(force = 0) { return loadCurrent(force === 1 ? 1 : 0) }
 defineExpose({ refresh })
-
-watch(() => props.section, () => { errorMsg.value = ''; internalError.value = ''; loadCurrent(0) })
 
 onMounted(() => {
   loadCurrent()
@@ -469,7 +466,11 @@ onMounted(() => {
     gwRegisterSource({ id: 'key-plain', scope: 'keys', kind: 'secret', label: '未确认保存的一次性明文密钥', isDirty: () => !!newPlainKey.value, discard: confirmSavedKey })
   }
 })
-onActivated(() => { active = true; loadCurrent(0) })
+onActivated(() => {
+  active = true
+  if (!activatedOnce) { activatedOnce = true; return }
+  loadCurrent(0)
+})
 // 停用即清空一次性明文，迟到响应不得重现；序号推进丢弃在途响应
 onDeactivated(() => { active = false; loadSeq++; internalSeq++; newPlainKey.value = ''; copied.value = false })
 onUnmounted(() => {
@@ -573,7 +574,7 @@ onUnmounted(() => {
 .mini-loading, .mini-empty { color: var(--color-text-secondary); font-size: 13px; padding: 32px; text-align: center; }
 
 /* 系统内部出网密钥：配置过程显性化卡片 */
-.internal-key-card { background: #faf6ef; border: 1px dashed var(--color-primary); border-radius: 12px; padding: 14px 16px; margin-bottom: 16px; }
+.internal-key-card { background: #faf6ef; border: 1px dashed var(--color-primary); border-radius: 12px; padding: 14px 16px; margin-top: 16px; }
 .ik-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
 .ik-head h3 { font-size: 13.5px; font-weight: 700; margin: 0; }
 .ik-steps { margin: 0 0 8px 18px; padding: 0; font-size: 12px; color: var(--color-text-secondary); line-height: 1.75; }

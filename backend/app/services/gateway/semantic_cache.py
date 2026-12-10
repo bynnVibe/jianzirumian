@@ -41,9 +41,9 @@ enabled = semantic_cache_enabled
 
 
 def effective_threshold() -> float:
-    """生效的命中阈值：系统设置页运行时覆盖 > .env 默认；clamp 0.5-0.99。
+    """生效的候选召回阈值：运行时覆盖 > .env 默认；clamp 0.5-0.99。
 
-    整改：去除旧 0.95 硬下限——高相似改述提问（余弦约 0.90-0.95）应能命中。
+    相似度达到阈值仍须通过等价验证，不代表可以直接复用答案。
     """
     from app.services.config_manager import runtime_config
     value = runtime_config.get("semantic_cache_threshold")
@@ -60,9 +60,15 @@ def normalize_question(text: str) -> str:
     return cache_policy.normalize_question(text)
 
 
+def _vector_valid(vec) -> bool:
+    return (isinstance(vec, list) and bool(vec)
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in vec)
+            and 0 < sum(v * v for v in vec) < float("inf"))
+
+
 def _cosine(a: List[float], b: List[float]) -> float:
     """余弦相似度（纯函数）；维度不一致或零向量返回 0.0。"""
-    if not a or not b or len(a) != len(b):
+    if not _vector_valid(a) or not _vector_valid(b) or len(a) != len(b):
         return 0.0
     dot = sum(x * y for x, y in zip(a, b))
     na = math.sqrt(sum(x * x for x in a))
@@ -84,11 +90,6 @@ def match_best(query_vec: List[float], entries: List[dict], threshold: float) ->
     out = dict(best)
     out["score"] = round(best_score, 4)
     return out
-
-
-# 高置信直放带：≥ 该值跳过 LLM 二次验证（实测 0.97+ 的同义改述曾被验证模型误拒，
-# 且每次验证额外消耗 2-4s）；[阈值, 高置信) 区间仍走等价性验证防误命中。
-HIGH_CONFIDENCE = 0.95
 
 
 def key_score(entry: dict, raw_vec: List[float], rw_vec: List[float]) -> float:
@@ -121,50 +122,47 @@ def match_multi(entries: List[dict], raw_vec: List[float], rw_vec: List[float]) 
 
 
 async def _confirm(hit: dict, question: str, user_id: str) -> bool:
-    """分层决策：高置信直放；中间带 LLM 等价性验证（验证不可用时高相似兜底）。"""
-    if hit.get("score", 0.0) >= HIGH_CONFIDENCE:
-        return True
-    return await cache_policy.equivalent(question, hit["question"], user_id, score=hit.get("score"))
+    """相似度仅用于召回；非原问精确命中必须确认等价，不确定即未命中。"""
+    try:
+        return (cache_policy.constraints_match(question, hit["question"])
+                and await cache_policy.equivalent(question, hit["question"], user_id))
+    except Exception:
+        return False
 
 
-def _entry_valid(e: dict, user_id: str, cur_revs: dict) -> bool:
-    """条目有效性：新条目按文档级依赖精确失效；旧条目回退全局版本相等。"""
-    if e.get("deps"):
-        return (e["revisions"].get("permissions") == cur_revs.get("permissions")
-                and cache_policy.deps_valid(e["deps"], e["sources"], user_id))
-    return e["revisions"] == cur_revs
+def _entry_valid(e: dict, user_id: str, cur_revs: dict, conn=None) -> bool:
+    """完整版本与来源依赖同时成立；未知依赖和旧政策不读。"""
+    return bool(e.get("policy_version") == cache_policy.VERSION and e.get("snapshot_id")
+                and not e.get("corrupt") and e.get("scope") == "personal" and not e.get("is_realtime")
+                and isinstance(e["sources"], list) and isinstance(e["deps"], dict)
+                and e["revisions"] == cur_revs
+                and cache_policy.digest(e["sources"]) == e["evidence_hash"]
+                and cache_policy.deps_valid(e["deps"], e["sources"], user_id, conn))
 
 
 # ---------------------------------------------------------------------------
-# 标签与阶梯 TTL
+# 兼容入口与固定硬 TTL
 # ---------------------------------------------------------------------------
 
 def resolve_scope(llm_scope: str, query: str, *, uses_relevant_memory: bool = False,
                   uses_personal_kb: bool = False) -> str:
-    """综合判定缓存域（公共/个人）。
-
-    判定优先级（安全优先，宁个人勿公共）：
-      1. 本轮回答引用了非公共知识库（个人库）内容 → personal（防跨用户泄露个人 KB 答案）；
-      2. 问题含个人数据信号（我的/根据我…）或本轮注入了用户相关记忆 → personal；
-      3. LLM 意图识别明确输出 public → public；
-      4. 其余一律 personal（含解析失败/缺省）。
-    """
+    """旧调用兼容：答案缓存始终为个人域，不接受模型授予公共共享。"""
     return "personal"
 
 
 def compute_ttl_seconds(is_realtime: bool, hit_count: int) -> int:
-    """阶梯 TTL（秒）：实时固定短档；非实时按命中热度冷/常命中/热点三档升级。"""
+    """静态答案最长 24 小时硬期限；实时不缓存，热度不影响期限。"""
     return 0 if is_realtime else min(86400, max(1, settings.ANSWER_CACHE_TTL_SECONDS))
 
 
 def _expires_at(is_realtime: bool, hit_count: int) -> str:
-    """按当前热度计算过期时间戳（ISO）。"""
+    """计算新条目的硬过期时间戳（ISO），不用于命中续期。"""
     ttl = compute_ttl_seconds(is_realtime, hit_count)
     return (datetime.now() + timedelta(seconds=ttl)).isoformat()
 
 
 def _is_expired(expires_at: str) -> bool:
-    """空串=旧数据不过期（向后兼容）；否则按 ISO 时间比较。"""
+    """按 ISO 时间判断过期；空串或非法期限一律视为过期。"""
     if not expires_at:
         return True
     try:
@@ -185,8 +183,13 @@ async def _embed(text: str) -> List[float]:
     try:
         from app.core.embeddings import EmbeddingFactory
         client = EmbeddingFactory.create_for_role("embed")
-        vec = await asyncio.to_thread(client.embed_query, text)
-        return list(vec) if vec else []
+        configured = db.query("SELECT id FROM gateway_upstreams WHERE category='embedding' AND enabled=1")
+        if configured and (len(configured) != 1 or str(getattr(client, "openai_api_base", "")).rstrip("/")
+                           != settings.GATEWAY_INTERNAL_URL.rstrip("/")):
+            return []
+        vec = await asyncio.to_thread(client.embed_query, normalize_question(text))
+        vec = list(vec)
+        return vec if _vector_valid(vec) else []
     except Exception as e:
         logger.warning("[网关语义缓存] embedding 失败，跳过: %s", e)
         return []
@@ -198,28 +201,19 @@ def _valid_user(user_id: str) -> bool:
 
 def _parse_row(row: dict) -> dict:
     """DB 行 → 内存条目（解析 sources/embedding JSON，附带域/实时/过期字段）。"""
-    try:
-        emb = json.loads(row.get("embedding") or "[]")
-    except Exception:
-        emb = []
-    try:
-        srcs = json.loads(row.get("sources") or "[]")
-    except Exception:
-        srcs = []
-    try:
-        revs = json.loads(row.get("revisions") or "{}")
-    except Exception:
-        revs = {}
-    try:
-        qemb = json.loads(row.get("query_embedding") or "[]")
-    except Exception:
-        qemb = []
-    try:
-        deps = json.loads(row.get("deps") or "{}")
-    except Exception:
-        deps = {}
+    parsed, corrupt = {}, False
+    for key, kind in (("embedding", list), ("sources", list), ("revisions", dict),
+                      ("query_embedding", list), ("deps", dict)):
+        try:
+            value = json.loads(row[key])
+            if not isinstance(value, kind):
+                raise ValueError("快照字段类型不符")
+            parsed[key] = value
+        except (ValueError, TypeError, KeyError):
+            parsed[key], corrupt = kind(), True
+    emb, srcs, revs, qemb, deps = (parsed[k] for k in ("embedding", "sources", "revisions", "query_embedding", "deps"))
     return {
-        "id": row.get("id"),
+        "id": row.get("id"), "corrupt": corrupt,
         "question": row.get("question"),
         "answer": row.get("answer"),
         "sources": srcs,
@@ -241,6 +235,12 @@ def _parse_row(row: dict) -> dict:
         "revisions": revs,
         "model": row.get("model", ""),
         "profile_hash": row.get("profile_hash", ""),
+        "policy_version": row.get("policy_version", 0),
+        "snapshot_id": row.get("snapshot_id", ""),
+        "context_hash": row.get("context_hash", ""),
+        "request_hash": row.get("request_hash", ""),
+        "kb_scope": row.get("kb_scope", "{}"),
+        "embedding_identity": row.get("embedding_identity", ""),
     }
 
 
@@ -248,56 +248,181 @@ def _parse_row(row: dict) -> dict:
 # 命中查找 / 写入（网关代理调用）
 # ---------------------------------------------------------------------------
 
-def _eligible(user_id: str, contract: dict, fingerprint: str) -> bool:
+def _eligible(user_id: str, contract: dict, fingerprint: str, conn=None) -> bool:
     return bool(semantic_cache_enabled() and _valid_user(user_id) and user_id != PUBLIC_USER
-                and contract and contract.get("owner") == user_id and fingerprint
+                and contract and fingerprint
                 and contract.get("decision", {}).get("kind") in ("knowledge_semantic", "model_exact")
-                and contract.get("revisions") == cache_policy.revisions())
+                and cache_policy.contract_current(contract, user_id, conn))
+
+
+def _matches_contract(entry: dict, contract: dict) -> bool:
+    # 语义复用不比较本轮有序证据（同义问句检索排序微差不应 miss）；
+    # 条目自身证据的合法性由 _entry_valid 的快照/依赖核验独立保证。
+    keys = ("context_hash", "embedding_identity", "profile_hash", "skills_hash")
+    exact = entry["cache_kind"] == "model_exact"
+    return (all(entry.get(k) == contract.get(k) for k in keys)
+            and entry["cache_kind"] == contract["decision"]["kind"]
+            and entry["kb_scope"] == cache_policy.canonical(contract["kb_scope"])
+            and (not exact or (entry["request_hash"] == contract["request_hash"]
+                               and entry["evidence_hash"] == contract.get("evidence_hash"))))
 
 
 async def lookup(user_id: str, question: str, threshold: Optional[float] = None,
                  *, scope: str = "personal", is_realtime: bool = False,
                  contract: Optional[dict] = None, fingerprint: str = "") -> Optional[dict]:
     """只有验证过的新版合同参与个人域查询；命中不续期。"""
+    hit, _ = await lookup_with_reason(
+        user_id, question, threshold, scope=scope, is_realtime=is_realtime,
+        contract=contract, fingerprint=fingerprint)
+    return hit
+
+
+async def lookup_with_reason(user_id: str, question: str, threshold: Optional[float] = None,
+                             *, scope: str = "personal", is_realtime: bool = False,
+                             contract: Optional[dict] = None, fingerprint: str = "") -> tuple:
+    """lookup 同口径，额外返回 miss 原因码（供链路追踪显性化未命中归因）。"""
     if is_realtime or scope != "personal" or not _eligible(user_id, contract, fingerprint):
-        return None
+        return None, "ineligible"
     if len(question.strip()) < settings.SEMANTIC_CACHE_MIN_QUESTION_CHARS:
-        return None
-    rows = db.query("SELECT * FROM semantic_cache_v2 WHERE user_id=? AND fingerprint=?",
-                    (user_id, fingerprint))
-    try:
-        cur_revs = cache_policy.revisions()
-    except Exception:
-        return None
-    # 条目有效性 = 未过期 + 文档级依赖未变（旧条目回退全局版本相等）+ 自身证据完整。
-    entries = [e for e in (_parse_row(r) for r in rows)
-               if not e["expired"] and _entry_valid(e, user_id, cur_revs)
-               and cache_policy.digest(e["sources"]) == e["evidence_hash"]]
-    if rows and not entries:
-        record_event(user_id=user_id, hit=False, outcome="invalidated", reason="expired")
+        return None, "question_too_short"
+    if normalize_question(question) != normalize_question(contract["query"]):
+        return None, "question_mismatch"
+    rows = db.query("SELECT * FROM semantic_cache_v2 WHERE user_id=? AND fingerprint=? AND policy_version=?",
+                    (user_id, fingerprint, cache_policy.VERSION))
+    parsed = [_parse_row(r) for r in rows]
+    entries = [e for e in parsed
+               if not e["expired"] and _entry_valid(e, user_id, contract["revisions"])
+               and _matches_contract(e, contract)]
+    if not entries:
+        return None, _entries_miss_reason(parsed, user_id, contract)
     hit = next((dict(e, score=1.0) for e in entries
                 if normalize_question(e["question"]) == normalize_question(question)), None)
-    rw = (contract.get("search_query") or "").strip()
-    if not hit and rw:
-        hit = next((dict(e, score=1.0) for e in entries
-                    if e["search_query"] and normalize_question(e["search_query"]) == normalize_question(rw)), None)
-    if not hit and contract["decision"]["kind"] == "knowledge_semantic" and entries:
-        raw_vec, rw_vec = await _embed_pair(question, rw)
-        cand, _best = match_multi(entries, raw_vec, rw_vec)
+    if not hit and contract["decision"]["kind"] == "knowledge_semantic":
+        raw_vec, rw_vec = await _embed_pair(question, contract.get("search_query") or "")
+        candidates = [e for e in entries if cache_policy.constraints_match(question, e["question"])]
+        if not candidates:
+            return None, "no_candidates"
+        cand, best_score = match_multi(candidates, raw_vec, rw_vec)
         thr = float(threshold) if threshold is not None else effective_threshold()
-        if cand and cand["score"] >= thr and await _confirm(cand, question, user_id):
-            hit = cand
-    if not hit or not _eligible(user_id, contract, fingerprint):
-        return None
+        if not cand or best_score < thr:
+            return None, "below_threshold"
+        if not await _confirm(cand, question, user_id):
+            return None, "equivalence_failed"
+        hit = cand
+    if not hit:
+        return None, "no_exact_match"
     now = datetime.now(timezone.utc).isoformat()
-    # 最后一次数据库内检查避免校验期间的并发过期／清除。
-    n = db.execute("UPDATE semantic_cache_v2 SET hit_count=hit_count+1,last_used_at=? "
-                   "WHERE id=? AND user_id=? AND expires_at>?", (now, hit["id"], user_id, now))
-    if not n:
-        return None
-    hit["hit_count"] += 1
-    hit["last_used_at"] = now
+    # 验证器等待期间可能发生覆盖、删除、撤权；复核与计数处于同一短事务。
+    with db.transaction() as conn:
+        if not _eligible(user_id, contract, fingerprint, conn):
+            return None, "recheck_failed"
+        row = conn.execute("SELECT * FROM semantic_cache_v2 WHERE id=? AND user_id=? AND fingerprint=?",
+                           (hit["id"], user_id, fingerprint)).fetchone()
+        current = _parse_row(dict(row)) if row else None
+        if (not current or current["snapshot_id"] != hit["snapshot_id"] or current["expired"]
+                or not _entry_valid(current, user_id, contract["revisions"], conn)
+                or not _matches_contract(current, contract) or current["answer"] != hit["answer"]):
+            return None, "recheck_failed"
+        conn.execute("UPDATE semantic_cache_v2 SET hit_count=hit_count+1,last_used_at=? WHERE id=?",
+                     (now, hit["id"]))
+    return dict(current, score=hit["score"], hit_count=current["hit_count"] + 1, last_used_at=now), ""
+
+
+def _entries_miss_reason(parsed: list, user_id: str, contract: dict) -> str:
+    """同指纹存在条目但全部被过滤时的归因：过期/依赖失效/合同约束不符。"""
+    if not parsed:
+        return "no_entries"
+    bad = parsed[0]
+    if bad["expired"]:
+        return "expired"
+    if not _entry_valid(bad, user_id, contract["revisions"]):
+        return "dependency_invalid"
+    return "contract_mismatch"
+
+
+async def lookup_ticket(user_id: str, question: str, *, contract: dict, fingerprint: str,
+                        threshold: Optional[float] = None) -> Optional[dict]:
+    """检索前 ticket 查找：无需本轮证据，条目用自带 deps/revisions 自核验。
+
+    仅限 knowledge_semantic 个人域条目；文档改/删、撤权、索引重建会使
+    _entry_valid/ticket_current 核验失败 → 自动 miss 回落完整流水线。
+    命中不续期；复核与计数同一短事务（与 lookup 同口径）。
+    """
+    hit, _ = await lookup_ticket_with_reason(
+        user_id, question, contract=contract, fingerprint=fingerprint, threshold=threshold)
     return hit
+
+
+async def lookup_ticket_with_reason(user_id: str, question: str, *, contract: dict, fingerprint: str,
+                                    threshold: Optional[float] = None) -> tuple:
+    """lookup_ticket 同口径，额外返回 miss 原因码（供链路追踪显性化归因）。"""
+    if not semantic_cache_enabled():
+        return None, "cache_disabled"
+    if not (_valid_user(user_id) and user_id != PUBLIC_USER and contract and fingerprint
+            and contract.get("decision", {}).get("kind") == "knowledge_semantic"):
+        return None, "ineligible"
+    if not cache_policy.ticket_current(contract, user_id):
+        return None, "ticket_stale"
+    if len(question.strip()) < settings.SEMANTIC_CACHE_MIN_QUESTION_CHARS:
+        return None, "question_too_short"
+    if normalize_question(question) != normalize_question(contract["query"]):
+        return None, "question_mismatch"
+    rows = db.query(
+        "SELECT * FROM semantic_cache_v2 WHERE user_id=? AND fingerprint=? AND policy_version=?"
+        " AND cache_kind='knowledge_semantic'",
+        (user_id, fingerprint, cache_policy.VERSION))
+    parsed = [_parse_row(r) for r in rows]
+    entries = [e for e in parsed
+               if not e["expired"] and _entry_valid(e, user_id, contract["revisions"])
+               and _matches_contract(e, contract)]
+    if not entries:
+        return None, _entries_miss_reason(parsed, user_id, contract)
+    hit = next((dict(e, score=1.0) for e in entries
+                if normalize_question(e["question"]) == normalize_question(question)), None)
+    if not hit:
+        raw_vec, rw_vec = await _embed_pair(question, contract.get("search_query") or "")
+        candidates = [e for e in entries if cache_policy.constraints_match(question, e["question"])]
+        if not candidates:
+            return None, "no_candidates"
+        cand, best_score = match_multi(candidates, raw_vec, rw_vec)
+        thr = float(threshold) if threshold is not None else effective_threshold()
+        if not cand or best_score < thr:
+            return None, "below_threshold"
+        if not await _confirm(cand, question, user_id):
+            return None, "equivalence_failed"
+        hit = cand
+    now = datetime.now(timezone.utc).isoformat()
+    # 验证器等待期间可能发生覆盖、删除、撤权；复核与计数处于同一短事务。
+    with db.transaction() as conn:
+        if not cache_policy.ticket_current(contract, user_id, conn):
+            return None, "recheck_failed"
+        row = conn.execute("SELECT * FROM semantic_cache_v2 WHERE id=? AND user_id=? AND fingerprint=?",
+                           (hit["id"], user_id, fingerprint)).fetchone()
+        current = _parse_row(dict(row)) if row else None
+        if (not current or current["snapshot_id"] != hit["snapshot_id"] or current["expired"]
+                or not _entry_valid(current, user_id, contract["revisions"], conn)
+                or not _matches_contract(current, contract) or current["answer"] != hit["answer"]):
+            return None, "recheck_failed"
+        conn.execute("UPDATE semantic_cache_v2 SET hit_count=hit_count+1,last_used_at=? WHERE id=?",
+                     (now, hit["id"]))
+    return dict(current, score=hit["score"], hit_count=current["hit_count"] + 1, last_used_at=now), ""
+
+
+def final_event(user_id: str, request_id: str) -> dict:
+    """回读某请求的最终缓存事件（hit/outcome/reason/score），供业务侧链路归因。
+
+    网关与业务同进程同库；探针事件 stage='probe' 不在此口径内。
+    """
+    if not user_id or not request_id:
+        return {}
+    try:
+        row = db.query_one(
+            "SELECT hit, outcome, reason, score, latency_ms FROM semantic_cache_events"
+            " WHERE user_id=? AND request_id=? AND stage='final' ORDER BY created_at DESC LIMIT 1",
+            (user_id, request_id))
+        return dict(row) if row else {}
+    except Exception:
+        return {}
 
 
 async def _embed_pair(question: str, rewrite: str) -> tuple:
@@ -313,74 +438,8 @@ async def _embed_pair(question: str, rewrite: str) -> tuple:
 
 async def probe(user_id: str, question: str, *, profile_hash: str = "",
                 skills_hash: str = "", search_query: str = "") -> Optional[dict]:
-    """意图改写后、检索前探针：命中直接复用缓存答案，跳过检索与上游 LLM。
-
-    双键匹配（原始问 + 归一化改写）取最大相似度；分层决策：≥0.95 直放，
-    [阈值, 0.95) 走 LLM 等价性验证。安全门禁：开关/合法用户/最小长度/
-    个人化与指代信号/实时类一律旁路；Skills 与画像属用户稳定上下文，
-    分别由 skills_hash/profile_hash 保证变更后旧条目不再命中。
-    条目有效性 = 未过期 + 文档级依赖未变 + 自身证据完整。
-    """
-    if not semantic_cache_enabled() or not _valid_user(user_id):
-        return None
-    q = (question or "").strip()
-    if len(q) < settings.SEMANTIC_CACHE_MIN_QUESTION_CHARS:
-        return None
-    if cache_policy._PERSONAL.search(q) or cache_policy._REFERENCE.search(q):
-        record_event(user_id=user_id, hit=False, outcome="bypass", reason="personalized_query", question=q)
-        return None
-    if cache_policy.detect_realtime(q):
-        record_event(user_id=user_id, hit=False, outcome="bypass", reason="dynamic_query", question=q)
-        return None
-    try:
-        revs = cache_policy.revisions()
-    except Exception:
-        return None
-    rows = db.query("SELECT * FROM semantic_cache_v2 WHERE user_id=? AND cache_kind='knowledge_semantic'",
-                    (user_id,))
-    entries = [e for e in (_parse_row(r) for r in rows)
-               if not e["expired"] and _entry_valid(e, user_id, revs)
-               and cache_policy.digest(e["sources"]) == e["evidence_hash"]
-               and e.get("profile_hash", "") == profile_hash
-               and e.get("skills_hash", "") == skills_hash]
-    if not entries:
-        record_event(user_id=user_id, hit=False, outcome="miss", reason="no_valid_entries", question=q)
-        return None
-    rw = (search_query or "").strip()
-    hit = next((dict(e, score=1.0) for e in entries
-                if normalize_question(e["question"]) == normalize_question(q)), None)
-    if not hit and rw:
-        hit = next((dict(e, score=1.0) for e in entries
-                    if e["search_query"] and normalize_question(e["search_query"]) == normalize_question(rw)), None)
-    if not hit:
-        raw_vec, rw_vec = await _embed_pair(q, rw)
-        if not raw_vec and not rw_vec:
-            return None
-        cand, best_score = match_multi(entries, raw_vec, rw_vec)
-        thr = effective_threshold()
-        if not cand or cand["score"] < thr:
-            record_event(user_id=user_id, hit=False, outcome="miss", reason="below_threshold",
-                         score=round(best_score, 4), question=q)
-            logger.info("[网关语义缓存] 探针未命中: user=%s best=%.4f thr=%.2f q=%s",
-                        user_id, best_score, thr, q[:60])
-            return None
-        if not await _confirm(cand, q, user_id):
-            record_event(user_id=user_id, hit=False, outcome="miss", reason="not_equivalent",
-                         score=cand["score"], question=q)
-            return None
-        hit = cand
-    now = datetime.now(timezone.utc).isoformat()
-    n = db.execute("UPDATE semantic_cache_v2 SET hit_count=hit_count+1,last_used_at=? "
-                   "WHERE id=? AND user_id=? AND expires_at>?", (now, hit["id"], user_id, now))
-    if not n:
-        return None
-    hit["hit_count"] += 1
-    hit["last_used_at"] = now
-    record_event(user_id=user_id, hit=True, entry_id=hit["id"], score=hit.get("score"),
-                 question=q, outcome="hit")
-    logger.info("[网关语义缓存] 检索前探针命中: user=%s score=%s question=%s",
-                user_id, hit.get("score"), q[:60])
-    return hit
+    """旧调用兼容：没有完整请求合同的检索前捷径永久旁路。"""
+    return None
 
 
 async def store(user_id: str, question: str, answer: str, sources: Optional[List[dict]] = None,
@@ -390,6 +449,8 @@ async def store(user_id: str, question: str, answer: str, sources: Optional[List
     if is_realtime or scope != "personal" or not _eligible(user_id, contract, fingerprint):
         return False
     q, a = question.strip(), answer.strip()
+    if normalize_question(q) != normalize_question(contract["query"]):
+        return False
     if len(q) < settings.SEMANTIC_CACHE_MIN_QUESTION_CHARS or len(a) < settings.SEMANTIC_CACHE_MIN_ANSWER_CHARS:
         return False
     from app.services.capability_gap import answer_indicates_failure
@@ -403,35 +464,38 @@ async def store(user_id: str, question: str, answer: str, sources: Optional[List
         rw = (contract.get("search_query") or "").strip()
         if kind == "knowledge_semantic":
             raw_vec, rw_vec = await _embed_pair(q, rw)
-            if not raw_vec:
+            if not _vector_valid(raw_vec) or (rw_vec and (not _vector_valid(rw_vec) or len(rw_vec) != len(raw_vec))):
                 return False
         else:
             raw_vec, rw_vec = [], []
-        if not _eligible(user_id, contract, fingerprint):
-            return False
-        deps = cache_policy.source_deps(contract["sources"]) if kind == "knowledge_semantic" else {}
         now = datetime.now(timezone.utc)
         ttl = min(compute_ttl_seconds(False, 0), int(contract["decision"]["ttl_seconds"]))
         if ttl <= 0:
             return False
-        db.execute(
-            "INSERT INTO semantic_cache_v2 (id,user_id,question,question_norm,answer,sources,embedding,"
-            "cache_kind,fingerprint,evidence_hash,revisions,model,upstream_id,profile_hash,expires_at,created_at,last_used_at,"
-            "search_query,query_embedding,skills_hash,deps) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(user_id,fingerprint,question_norm) DO UPDATE SET "
-            "answer=excluded.answer,sources=excluded.sources,embedding=excluded.embedding,"
-            "search_query=excluded.search_query,query_embedding=excluded.query_embedding,"
-            "skills_hash=excluded.skills_hash,deps=excluded.deps,"
-            "expires_at=excluded.expires_at,created_at=excluded.created_at,last_used_at=excluded.last_used_at",
-            (str(uuid.uuid4()), user_id, q, normalize_question(q), a,
-             cache_policy.canonical(contract["sources"]), json.dumps(raw_vec), kind,
-             fingerprint, contract["evidence_hash"], cache_policy.canonical(contract["revisions"]),
-             contract["model"], upstream_id, contract.get("profile_hash", ""),
-             (now + timedelta(seconds=ttl)).isoformat(), now.isoformat(), now.isoformat(),
-             rw if kind == "knowledge_semantic" else "", json.dumps(rw_vec),
-             contract.get("skills_hash", ""), json.dumps(deps, ensure_ascii=False)),
-        )
+        snapshot = {
+            "id": str(uuid.uuid4()), "user_id": user_id, "question": q, "question_norm": normalize_question(q),
+            "answer": a, "sources": cache_policy.canonical(contract["sources"]),
+            "embedding": cache_policy.canonical(raw_vec), "cache_kind": kind, "fingerprint": fingerprint,
+            "evidence_hash": contract["evidence_hash"], "revisions": cache_policy.canonical(contract["revisions"]),
+            "model": contract["model"], "upstream_id": upstream_id, "profile_hash": contract.get("profile_hash", ""),
+            "expires_at": (now + timedelta(seconds=ttl)).isoformat(), "created_at": now.isoformat(),
+            "last_used_at": now.isoformat(), "search_query": rw if kind == "knowledge_semantic" else "",
+            "query_embedding": cache_policy.canonical(rw_vec), "skills_hash": contract.get("skills_hash", ""),
+            "deps": cache_policy.canonical(contract["deps"]), "policy_version": cache_policy.VERSION,
+            "context_hash": contract["context_hash"], "request_hash": contract["request_hash"],
+            "kb_scope": cache_policy.canonical(contract["kb_scope"]),
+            "embedding_identity": contract["embedding_identity"], "snapshot_id": str(uuid.uuid4()),
+            "hit_count": 0, "scope": "personal", "is_realtime": 0,
+        }
+        columns = list(snapshot)
+        updates = [k for k in columns if k not in ("id", "user_id", "fingerprint", "question_norm")]
+        with db.transaction() as conn:
+            if not _eligible(user_id, contract, fingerprint, conn):
+                return False
+            conn.execute(
+                f"INSERT INTO semantic_cache_v2 ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)}) "
+                "ON CONFLICT(user_id,fingerprint,question_norm) DO UPDATE SET "
+                + ','.join(f"{k}=excluded.{k}" for k in updates), tuple(snapshot.values()))
         _trim(user_id)
         return True
     except Exception as e:
@@ -480,8 +544,7 @@ def purge_expired() -> int:
 
 def list_entries(user_id: str, limit: int = 50, *, include_public: bool = True) -> List[dict]:
     """列出缓存条目（本人个人域 + 可选公共域，按最近使用倒序，不含 embedding）。"""
-    cols = ("id, question, answer, sources, hit_count, scope, is_realtime, expires_at,"
-            " created_at, last_used_at, cache_kind, evidence_hash, model")
+    cols = "*"
     rows: List[dict] = []
     if _valid_user(user_id):
         rows += db.query(
@@ -496,10 +559,28 @@ def list_entries(user_id: str, limit: int = 50, *, include_public: bool = True) 
         if e["id"] in seen:
             continue
         seen.add(e["id"])
-        e.pop("embedding", None)
+        e["invalid_reason"] = _invalid_reason(r, user_id)
+        for key in ("embedding", "query_embedding", "deps", "kb_scope", "revisions"):
+            e.pop(key, None)
         out.append(e)
     out.sort(key=lambda x: x.get("last_used_at") or "", reverse=True)
     return out[: int(limit)]
+
+
+def _invalid_reason(row: dict, user_id: str) -> str:
+    if row.get("policy_version") != cache_policy.VERSION:
+        return "legacy_policy"
+    entry = _parse_row(row)
+    if entry["expired"]:
+        return "expired"
+    try:
+        if not _entry_valid(entry, user_id, cache_policy.revisions()):
+            return "dependency_changed"
+        if entry["cache_kind"] == "knowledge_semantic" and entry["embedding_identity"] != cache_policy.embedding_identity():
+            return "dependency_changed"
+    except Exception:
+        return "dependency_unverifiable"
+    return ""
 
 
 def count(user_id: str) -> int:
@@ -545,7 +626,8 @@ def record_event(*, user_id: str = "", scope: str = "personal", hit: bool,
                  entry_id: str = "", score: Optional[float] = None,
                  latency_ms: int = 0, est_tokens: int = 0, saved_tokens: int = 0,
                  question: str = "", outcome: str = "", reason: str = "",
-                 validation_ms: int = 0) -> Optional[str]:
+                 validation_ms: int = 0, request_id: str = "", gateway_log_id: str = "",
+                 stage: str = "final") -> Optional[str]:
     """记录一次缓存命中/未命中事件（失败静默不阻断主链路）。
 
     返回事件 id：miss 事件供上游成功后按真实 usage 补记 est_tokens。
@@ -555,13 +637,24 @@ def record_event(*, user_id: str = "", scope: str = "personal", hit: bool,
         eid = str(uuid.uuid4())
         db.execute(
             "INSERT INTO semantic_cache_events (id, created_at, user_id, scope, hit,"
-            " entry_id, score, latency_ms, est_tokens, saved_tokens, question,outcome,reason,validation_ms)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " entry_id, score, latency_ms, est_tokens, saved_tokens, question,outcome,reason,validation_ms,"
+            " policy_version,request_id,gateway_log_id,stage,attempt_count)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)"
+            " ON CONFLICT(user_id,request_id) WHERE stage='final' AND request_id<>'' DO UPDATE SET"
+            " hit=excluded.hit,outcome=excluded.outcome,reason=excluded.reason,entry_id=excluded.entry_id,"
+            " score=excluded.score,latency_ms=semantic_cache_events.latency_ms+excluded.latency_ms,"
+            " validation_ms=semantic_cache_events.validation_ms+excluded.validation_ms,"
+            " gateway_log_id=excluded.gateway_log_id,est_tokens=excluded.est_tokens,saved_tokens=excluded.saved_tokens,"
+            " attempt_count=semantic_cache_events.attempt_count+1",
             (eid, datetime.now().isoformat(), user_id or "", "personal",
              1 if hit else 0, entry_id or "", float(score) if score is not None else 0.0,
              int(latency_ms or 0), int(est_tokens or 0), int(saved_tokens or 0),
              redact_log_text((question or "")[:120]), outcome or ("hit" if hit else "miss"),
-             reason, int(validation_ms or 0)))
+             reason, int(validation_ms or 0), cache_policy.VERSION, request_id or "", gateway_log_id or "", stage))
+        if request_id and stage == "final":
+            row = db.query_one("SELECT id FROM semantic_cache_events WHERE user_id=? AND request_id=? AND stage='final'",
+                               (user_id or "", request_id))
+            return row["id"] if row else None
         return eid
     except Exception as e:
         logger.warning("[网关语义缓存] 监控事件记录失败: %s", e)
@@ -580,14 +673,9 @@ def update_event_tokens(event_id: str, est_tokens: int) -> None:
 
 
 def monitor_stats(days: int = 7) -> dict:
-    """语义缓存监控聚合（require_ops 面板）。
+    """当前政策按请求去重；仅关联缓存 miss 的网关日志，不以非配对均值冒充收益。
 
-    口径：
-    - 命中率 = 命中事件 / (命中+未命中)；命中响应时间取事件 latency_ms（查找开销）；
-    - 未命中对照 = 同窗口 gateway_logs 真实出网成功请求（total_tokens>0 排除缓存合成响应）；
-    - 节省时间 = Σ(未命中均值 − 命中时延)；节省 Token = Σ saved_tokens；
-    - 空间占用 = 条目 question+answer+sources+embedding 字节求和（MB）；
-    - 语义详情返回前经 redact_log_text 脱敏（PII 单一事实源）。
+    空间为全部条目字段的 UTF-8 载荷字节，不含 SQLite 页与索引开销。
     """
     from app.core.log_setup import redact_log_text
     days = max(1, int(days or 7))
@@ -597,19 +685,21 @@ def monitor_stats(days: int = 7) -> dict:
         "SELECT COUNT(*) AS n, COALESCE(SUM(hit), 0) AS hits,"
         " AVG(CASE WHEN hit = 1 THEN latency_ms END) AS hit_latency,"
         " COALESCE(SUM(saved_tokens), 0) AS saved_tokens"
-        " FROM semantic_cache_events WHERE created_at >= ? AND outcome IN ('hit','miss')", (since,)) or {}
+        " FROM semantic_cache_events WHERE created_at >= ? AND outcome IN ('hit','miss')"
+        " AND policy_version=? AND stage='final'", (since, cache_policy.VERSION)) or {}
     total_ev = int(ev.get("n") or 0)
     hits = int(ev.get("hits") or 0)
     hit_latency = float(ev.get("hit_latency") or 0)
     miss = db.query_one(
-        "SELECT COUNT(*) AS n, AVG(latency_ms) AS latency, AVG(total_tokens) AS tokens"
-        " FROM gateway_logs WHERE created_at >= ? AND status = 'ok' AND total_tokens > 0",
-        (since,)) or {}
+        "SELECT COUNT(*) AS n, AVG(g.latency_ms) AS latency, AVG(g.total_tokens) AS tokens"
+        " FROM semantic_cache_events e JOIN gateway_logs g ON g.id=e.gateway_log_id"
+        " WHERE e.created_at>=? AND e.policy_version=? AND e.stage='final' AND e.outcome='miss'"
+        " AND g.status='ok' AND g.total_tokens>0", (since, cache_policy.VERSION)) or {}
     miss_latency = float(miss.get("latency") or 0)
     miss_tokens = float(miss.get("tokens") or 0)
-    space = db.query_one(
-        "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(question) + LENGTH(answer)"
-        " + LENGTH(sources) + LENGTH(embedding)), 0) AS bytes FROM semantic_cache_v2") or {}
+    columns = [r["name"] for r in db.query("PRAGMA table_info(semantic_cache_v2)")]
+    payload_size = "+".join(f"COALESCE(LENGTH(CAST({c} AS BLOB)),0)" for c in columns)
+    space = db.query_one(f"SELECT COUNT(*) AS n, COALESCE(SUM({payload_size}),0) AS bytes FROM semantic_cache_v2") or {}
     pub = db.query_one(
         "SELECT COUNT(*) AS n FROM semantic_cache_v2 WHERE user_id = ?", (PUBLIC_USER,)) or {}
     expired = db.query_one(
@@ -618,14 +708,14 @@ def monitor_stats(days: int = 7) -> dict:
     daily_rows = db.query(
         "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS n, COALESCE(SUM(hit), 0) AS hits,"
         " COALESCE(SUM(saved_tokens), 0) AS saved_tokens FROM semantic_cache_events"
-        " WHERE created_at >= ? AND outcome IN ('hit','miss') GROUP BY day ORDER BY day", (since,))
+        " WHERE created_at >= ? AND outcome IN ('hit','miss') AND policy_version=? AND stage='final'"
+        " GROUP BY day ORDER BY day", (since, cache_policy.VERSION))
     daily = [{"day": r["day"], "hits": int(r["hits"]), "misses": int(r["n"]) - int(r["hits"]),
               "hit_rate": round(int(r["hits"]) / int(r["n"]), 4) if r["n"] else 0.0,
-              "saved_tokens": int(r["saved_tokens"])} for r in daily_rows]
+              "saved_tokens": None} for r in daily_rows]
     entries = []
     for r in db.query(
-            "SELECT id, question, answer, hit_count, scope, is_realtime, expires_at, last_used_at,"
-            " created_at,cache_kind,evidence_hash,model FROM semantic_cache_v2"
+            "SELECT * FROM semantic_cache_v2"
             " ORDER BY hit_count DESC, last_used_at DESC LIMIT 50"):
         entries.append({
             "id": r["id"],
@@ -638,28 +728,29 @@ def monitor_stats(days: int = 7) -> dict:
             "last_used_at": (r.get("last_used_at") or "")[:16],
             "created_at": r.get("created_at"), "expires_at": r.get("expires_at"),
             "cache_kind": r.get("cache_kind"), "evidence_hash": r.get("evidence_hash"),
-            "model": r.get("model"),
+            "model": r.get("model"), "policy_version": r.get("policy_version"),
+            "invalid_reason": _invalid_reason(r, r["user_id"]),
         })
     n_space = int(space.get("n") or 0)
     reasons = db.query("SELECT outcome,reason,COUNT(*) AS count FROM semantic_cache_events "
-                       "WHERE created_at>=? AND outcome IN ('bypass','invalidated') GROUP BY outcome,reason", (since,))
+                       "WHERE created_at>=? AND policy_version=? AND stage='final' AND reason<>''"
+                       " GROUP BY outcome,reason", (since, cache_policy.VERSION))
     bypasses = sum(r["count"] for r in reasons if r["outcome"] == "bypass")
     return {
-        "policy_version": 2, "reasons": reasons,
+        "policy_version": cache_policy.VERSION, "reasons": reasons,
         "days": days,
         "enabled": semantic_cache_enabled(),
         "overview": {
             "requests": total_ev, "hits": hits, "misses": total_ev - hits,
             "bypasses": bypasses, "bypass_rate": round(bypasses / max(1, total_ev + bypasses), 4),
-            "savings_are_estimates": True,
+            "savings_are_estimates": False, "savings_status": "unmeasured",
             "hit_rate": round(hits / total_ev, 4) if total_ev else 0.0,
-            "saved_time_ms": int(hits * max(0.0, miss_latency - hit_latency)),
-            "saved_tokens": int(ev.get("saved_tokens") or 0),
+            "saved_time_ms": None, "saved_tokens": None,
         },
         "comparison": {
             "hit_avg_latency_ms": round(hit_latency, 1),
             "miss_avg_latency_ms": round(miss_latency, 1),
-            "hit_tokens": 0,
+            "hit_tokens": 0, "auxiliary_tokens": None,
             "miss_avg_tokens": round(miss_tokens, 1),
             "miss_samples": int(miss.get("n") or 0),
         },
@@ -692,8 +783,9 @@ def stats(user_id: str) -> dict:
     return {
         "enabled": semantic_cache_enabled(),
         "threshold": effective_threshold(),
-        "policy_version": 2, "signing_ready": bool(cache_policy.signing_key()),
-        "public_enabled": False, "hard_ttl_seconds": compute_ttl_seconds(False, 0),
+        "policy_version": cache_policy.VERSION, "signing_ready": bool(cache_policy.signing_key()),
+        "public_enabled": False, "probe_enabled": True,
+        "hard_ttl_seconds": compute_ttl_seconds(False, 0),
         "count": int((own or {}).get("n", 0)) if valid else 0,
         "total_hits": int((own or {}).get("hits", 0)) if valid else 0,
         "public_count": int((pub or {}).get("n", 0)),

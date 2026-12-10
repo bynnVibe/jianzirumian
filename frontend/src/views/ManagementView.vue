@@ -420,13 +420,13 @@
             <span class="section-badge" :class="scForm.enabled ? 'ok' : ''">{{ scForm.enabled ? '全局开启' : '已关闭' }}</span>
           </summary>
           <p class="section-desc">
-            高相似问题命中后直接复用已有回答，跳过检索与模型调用，避免重复消耗相同资源。开关在此统一管理，开启后对所有用户生效（不再按用户单独开关）。本页保存立即生效。
+            仅在个人域内复用静态答案，知识检索仍执行。网关核对权限、上下文、证据及模型身份，语义候选确认等价后才跳过回答生成；验证本身可能消耗模型资源。多轮仅允许完整请求精确复用。全局开关在此管理，本页保存立即生效。
           </p>
 
           <div class="toggle-row">
             <div class="toggle-info">
               <span class="toggle-label">{{ scForm.enabled ? '语义缓存已开启（所有用户）' : '语义缓存已关闭' }}</span>
-              <span class="toggle-hint">{{ scForm.enabled ? '所有用户的相似问题命中直回，跳过检索与答复' : '所有问题均走检索与答复' }}</span>
+              <span class="toggle-hint">{{ scForm.enabled ? '所有用户均启用个人域复用，命中跳过回答生成' : '所有问题均走检索与答复' }}</span>
             </div>
             <button class="toggle-switch" :class="{ active: scForm.enabled }" @click="scForm.enabled = !scForm.enabled">
               <span class="toggle-knob"></span>
@@ -444,7 +444,7 @@
                 max="0.99"
                 step="0.01"
               />
-              <span class="toggle-hint">0.5 ~ 0.99，越低越容易命中（默认 0.70）；≥0.95 直放，其余需 LLM 等价验证</span>
+              <span class="toggle-hint">0.5 ~ 0.99，候选召回阈值（默认 0.70）；非原问精确命中均需等价验证，高分不免检</span>
             </div>
           </div>
 

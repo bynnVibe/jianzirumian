@@ -464,7 +464,7 @@ test('Token 统一刷新入口：统计项刷合并统计，context latest/histo
   assert.equal(ctx.calls.filter(([name]) => name === 'getGatewayTokenAnalysis').length, 0)
 })
 
-// ================= KeysPanel：list/internal 解绑 / 明文生命周期 =================
+// ================= KeysPanel：同屏加载 / 明文生命周期 =================
 
 const keysApi = {
   listGatewayKeys: () => ({ data: { keys: [{ id: 'k1', name: 'demo', key_type: 'public', enabled: true, token_quota: 0, request_quota: 0, bound_users: [] }], models: [] } }),
@@ -477,12 +477,22 @@ const keysApi = {
   rotateGatewayInternalKey: () => ({ data: { key: { key: 'sk-***' } } }),
 }
 
-test('密钥 list 只拉密钥+用户，internal 只拉内部元数据，解除捆绑加载', async () => {
-  const list = await panelHarness('../components/gateway/KeysPanel.vue', { props: { section: 'list' }, api: keysApi })
-  assert.deepEqual(list.calls.map(([name]) => name).sort(), ['listGatewayKeys', 'listUsers'])
-  const internal = await panelHarness('../components/gateway/KeysPanel.vue', { props: { section: 'internal' }, api: keysApi })
-  assert.deepEqual(internal.calls.map(([name]) => name).sort(), ['getGatewayInternalKey', 'listUsers'])
-  assert.equal(internal.bindings.internalMeta.value.configured, true)
+test('密钥单模块同屏：列表+内部元数据并行加载，首次激活不重复取数', async () => {
+  const view = await panelHarness('../components/gateway/KeysPanel.vue', { props: { section: 'list' }, api: keysApi })
+  assert.deepEqual(view.calls.map(([name]) => name).sort(), ['getGatewayInternalKey', 'listGatewayKeys', 'listUsers'])
+  assert.equal(view.bindings.loading.value, false)
+  assert.equal(view.bindings.internalLoading.value, false)
+  assert.equal(view.bindings.internalMeta.value.configured, true)
+  const html = await view.html()
+  assert.ok(html.includes('生成密钥') && html.includes('系统内部调用密钥') && html.includes('轮换密钥'))
+  // KeepAlive 首次激活不重复取数；再次激活才重验两项
+  const before = view.calls.length
+  await view.activate()
+  assert.equal(view.calls.length, before)
+  await view.activate()
+  assert.equal(view.calls.length, before + 2)
+  assert.equal(view.bindings.loading.value, false)
+  assert.equal(view.bindings.internalLoading.value, false)
 })
 
 test('一次性明文：创建在途时停用面板，迟到响应不重现明文', async () => {
@@ -671,4 +681,29 @@ test('默认模型独立保存不重置角色草稿，discard 按基线还原行
   assert.equal(restored.model_name, 'm-old')
   assert.equal(view.bindings.defaultModel.value, 'm-other')
   assert.equal(view.bindings.isDirty(), false)
+})
+
+test('KeepAlive 首次激活不重验：加载态正常解除，角色表与默认模型同屏呈现', async () => {
+  const view = await panelHarness('../components/gateway/RoleRoutesPanel.vue', { props: { section: 'bindings' }, api: routesApi })
+  // 模拟 KeepAlive 首次挂载后紧随的 activated（旧实现会推进 loadSeq 导致 loading 永不复位）
+  await view.activate()
+  assert.equal(view.bindings.loading.value, false)
+  assert.equal(view.bindings.rows.value.length, 2)
+  const html = await view.html()
+  assert.ok(html.includes('加载路由中…') === false)
+  assert.ok(html.includes('保存全部') && html.includes('网关默认模型') && html.includes('保存默认模型'))
+  // 再次激活才重验，且不覆盖 dirty 草稿
+  view.bindings.rows.value[0].model_name = 'm-new'
+  await view.activate()
+  assert.equal(view.bindings.rows.value[0].model_name, 'm-new')
+  assert.equal(view.bindings.loading.value, false)
+})
+
+test('业务路由旧 default-model 深链回退单模块默认项，子导航不再拆分两子项', async () => {
+  const view = await gatewayHarness({ tab: 'routes', section: 'default-model' })
+  assert.deepEqual(view.replaces, [{ query: { tab: 'routes', section: 'bindings' } }])
+  const html = await view.html()
+  assert.match(html, /业务路由 \/ 路由配置/)
+  assert.ok(html.includes('路由配置'))
+  assert.ok(!html.includes('角色绑定') && !html.includes('网关默认模型')) // 子导航不再出现两个子项
 })

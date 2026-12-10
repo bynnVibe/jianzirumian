@@ -487,7 +487,7 @@ const panelRefs = {
   tokens: tokensRef, logs: logsRef, security: securityRef,
 }
 // 含配置草稿的子项：刷新前需走「保存后刷新/丢弃并刷新/取消」
-const CONFIG_SECTIONS = { routes: ['bindings', 'default-model'], security: ['mode', 'detection', 'rules', 'lists'] }
+const CONFIG_SECTIONS = { routes: ['bindings'], security: ['mode', 'detection', 'rules', 'lists'] }
 
 async function refreshCurrent() {
   if (dashLoading.value) return
@@ -534,7 +534,7 @@ onMounted(() => {
   backdrop-filter: blur(8px);
   z-index: 20;
 }
-.header-inner { padding: 14px 32px 6px; max-width: 1240px; margin: 0 auto; display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.header-inner { padding: 14px 32px 6px; display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .header-eyebrow { font-size: 11px; letter-spacing: 2.5px; text-transform: uppercase; color: var(--color-primary); font-weight: 700; }
 .header-title h1 { font-size: 20px; font-weight: 700; margin: 2px 0 4px; letter-spacing: -0.3px; }
 .header-sub { font-size: 12px; color: var(--color-text-secondary); max-width: 880px; line-height: 1.55; }
@@ -542,7 +542,7 @@ onMounted(() => {
 .header-actions { flex-shrink: 0; padding-top: 4px; }
 
 /* 区域1：单行可横滚 */
-.gw-tabs { max-width: 1240px; margin: 0 auto; padding: 8px 32px 0; display: flex; gap: 4px; overflow-x: auto; scrollbar-width: thin; }
+.gw-tabs { padding: 8px 32px 0; display: flex; gap: 4px; overflow-x: auto; scrollbar-width: thin; }
 .gw-tab {
   padding: 9px 16px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap;
   background: transparent; border: none; border-bottom: 2px solid transparent;
@@ -557,8 +557,7 @@ onMounted(() => {
   flex: 1;
   min-height: 0;
   width: 100%;
-  max-width: 1240px;
-  margin: 0 auto;
+  /* 随窗口宽度自适应：不限宽居中，避免宽屏两侧大片留白、与头部错位 */
   padding: 16px 32px 24px;
   box-sizing: border-box;
   display: grid;
@@ -568,7 +567,8 @@ onMounted(() => {
 }
 .gw-subnav {
   display: flex; flex-direction: column; gap: 4px;
-  align-self: start; min-height: 0; max-height: 100%; overflow-y: auto;
+  /* 撑满整列高度，子项少时不再悬空留白；超出时列内自滚 */
+  align-self: stretch; min-height: 0; overflow-y: auto;
   padding: 8px; box-sizing: border-box;
   background: var(--color-bg-soft, rgba(0, 0, 0, 0.02));
   border: 1px solid var(--color-border, #e5ddd0); border-radius: 12px;

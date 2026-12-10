@@ -14,7 +14,7 @@ import {
   sectionTitle,
 } from './gatewayNavigation.js'
 
-test('菜单完整：8 模块 29 子项，键唯一，默认项存在于所属模块', () => {
+test('菜单完整：8 模块 27 子项，键唯一，默认项存在于所属模块', () => {
   const moduleKeys = GW_MODULES.map((m) => m.key)
   assert.deepEqual(moduleKeys, ['dashboard', 'upstreams', 'rules', 'routes', 'keys', 'tokens', 'logs', 'security'])
   assert.equal(new Set(moduleKeys).size, moduleKeys.length)
@@ -32,8 +32,14 @@ test('菜单完整：8 模块 29 子项，键唯一，默认项存在于所属�
       total += 1
     }
   }
-  assert.equal(total, 29)
+  assert.equal(total, 27)
   assert.equal(DEFAULT_MODULE, 'dashboard')
+  // 业务路由合并为单模块：角色绑定与默认模型同屏，旧 default-model 深链回退默认项
+  assert.deepEqual(moduleOf('routes').sections.map((s) => s.key), ['bindings'])
+  assert.deepEqual(resolveNav({ tab: 'routes', section: 'default-model' }), { tab: 'routes', section: 'bindings', event: '', exact: false })
+  // 密钥·配额合并为单模块：密钥列表与内部密钥同屏，旧 internal 深链回退默认项
+  assert.deepEqual(moduleOf('keys').sections.map((s) => s.key), ['list'])
+  assert.deepEqual(resolveNav({ tab: 'keys', section: 'internal' }), { tab: 'keys', section: 'list', event: '', exact: false })
 })
 
 test('无参数进入默认仪表盘运行概览，且需要规范化地址', () => {
@@ -42,7 +48,7 @@ test('无参数进入默认仪表盘运行概览，且需要规范化地址', ()
   assert.deepEqual(resolveNav({ tab: 'dashboard' }), { tab: 'dashboard', section: 'overview', event: '', exact: false })
 })
 
-test('全部 29 个合法组合原样解析并标记 exact', () => {
+test('全部 27 个合法组合原样解析并标记 exact', () => {
   for (const mod of GW_MODULES) {
     for (const sec of mod.sections) {
       const nav = resolveNav({ tab: mod.key, section: sec.key })

@@ -17,6 +17,8 @@ import logging
 import re
 import time
 import uuid
+
+import httpx
 from datetime import datetime
 from contextlib import aclosing
 from typing import AsyncGenerator, List, Optional
@@ -605,6 +607,7 @@ class ChatService:
             yield f"data: {self._json_event('status', {'phase': 'attachments_saved', 'attachments': att_meta, 'message_id': user_msg.message_id})}\n\n"
 
         if parsed_command.name:
+            self._note_cache_skip("capability_workflow")
             assistant = Message(role="assistant", content="", use_knowledge=False, use_search=False)
             session.add_message(assistant)
             self._persist_session(session)
@@ -787,43 +790,9 @@ class ChatService:
                 "content": f"【用户已启用的技能要求，请在回答中遵循】\n{skills_text}",
             })
 
-        # 2.7 语义缓存探针（意图改写之后、检索之前）：高相似重复提问直接复用缓存答案，
-        # 跳过检索/复杂度分流/证据校验/上游生成。安全门禁：无附件/联网/命令/强刷/续任务，
-        # 且无查询相关记忆/个人工具/运行时 Skill 等逐轮个性化上下文（不得复用）；
-        # prompt 类 Skills 与常驻画像属用户稳定上下文，允许复用，
-        # 由 skills_hash/profile_hash 保证内容变更后旧条目不再命中。
+        # 只在完整上下文和证据形成后签约，由网关统一读取；不跳过检索与证据校验。
         search_query, _intent, intent_scope, intent_done = "", {}, "personal", False
-        probe_eligible = (use_knowledge and not use_search and not attachments and not parsed_command.name
-                          and not force_refresh and not resume_checkpoint_id and not relevant_text
-                          and not _SKILL_DISTILL_RE.search(query or "") and user_id not in ("", "guest"))
-        if probe_eligible:
-            from app.services import skill_runtime as _probe_sr, personal_tools as _probe_pt
-            probe_eligible = not _probe_sr.catalog(user_id) and not _probe_pt.catalog(user_id)
-        if probe_eligible:
-            from app.services.gateway import semantic_cache as _probe_sc
-            yield f"data: {self._json_event('status', {'phase': 'rewriting', 'message': '正在理解你的问题...'})}\n\n"
-            search_query, _intent = await self._rewrite_intent(retrieval_query, llm_provider, ocr_excerpt, user_id=user_id)
-            intent_scope = _intent.get("scope") or "personal"
-            intent_done = True
-            if search_query != retrieval_query.strip():
-                logger.info("检索查询改写: %r → %r", retrieval_query[:50], search_query[:50])
-            try:
-                probe_hit = await _probe_sc.probe(
-                    user_id, effective_query,
-                    profile_hash=cache_policy.digest(index_text + "\n" + profile_text),
-                    skills_hash=cache_policy.digest(skills_text + "\n" + instruction_text),
-                    search_query=search_query)
-            except Exception as probe_err:
-                logger.warning("语义缓存探针失败（走正常流水线）: %s", probe_err)
-                probe_hit = None
-            if probe_hit:
-                obs.record_step("semantic_cache_probe",
-                                f"hit score={probe_hit.get('score')} entry={probe_hit.get('id')}",
-                                fail_trace=False)
-                async for ev in self._finalize_cache_hit(session, user_msg, probe_hit):
-                    yield ev
-                return
-            obs.record_step("semantic_cache_probe", "miss，走检索流水线", fail_trace=False)
+        cache_agent_attempted = False
 
         from app.services import skill_runtime
         runtime_skill = {"context": "", "tool_used": False, "records": []}
@@ -926,6 +895,7 @@ class ChatService:
                     fail_trace=False,
                 )
             if mode in ("react", "plan_execute"):
+                cache_agent_attempted = True
                 # 检索快照复用（开启联网后重发同一问题）：沿用上一轮知识检索产物，不重复检索
                 agent_reuse = (retrieval_reuse.load(session.session_id, user_id, query)
                                if (reuse_retrieval and use_knowledge) else None)
@@ -967,6 +937,7 @@ class ChatService:
                         yield f"data: {self._json_event('error', {'message': f'复杂问答处理失败：{e}'})}\n\n"
                         return
                 if not agent_failed_early:
+                    self._note_cache_skip("agent_route")
                     if runtime_skill["records"]:
                         process = agent_result.get("agent_process") or {"plan": [], "tools": []}
                         process["tools"] = runtime_skill["records"] + process.get("tools", [])
@@ -1020,7 +991,7 @@ class ChatService:
                           else None)
         # 意图识别产出的缓存域标签（公共/个人）；默认 personal（安全），
         # 启用知识库时由 analyze_intent 覆盖，作为网关语义缓存的键之一。
-        # （探针 eligible 的轮次已在 2.7 提前完成改写，此处直接复用）
+        # 缓存只复用答案，不改变本轮检索路径。
         evidence_sufficient = False
         try:
             cache_revision = cache_policy.revisions()
@@ -1041,6 +1012,34 @@ class ChatService:
                 intent_done = True
                 if search_query != retrieval_query.strip():
                     logger.info("检索查询改写: %r → %r", retrieval_query[:50], search_query[:50])
+
+            # 4.0 检索前缓存探针（ticket）：意图识别后、检索前，经网关准入并由
+            # 条目自带 deps/revisions 自核验；命中短路本轮（跳过检索/重排/证据校验/
+            # 生成），miss 或任何异常回落下方完整流水线。动态信号（实时/个人/指代/
+            # 历史指令/非 static/工具/附件/联网等）不探测，与 decide 门禁同口径；
+            # 未探测/未命中均落 span 显性化归因（链路追踪缓存判定区块同源）。
+            gate_reason = self._probe_gate_reason(
+                use_knowledge=True, realtime_direct=realtime_direct, reuse_snapshot=reuse_snapshot,
+                use_search=use_search, attachments=attachments, selected_tools=selected_tools,
+                force_refresh=force_refresh, resume_checkpoint_id=resume_checkpoint_id,
+                tool_context_text=tool_context_text, runtime_skill=runtime_skill,
+                cache_agent_attempted=cache_agent_attempted, parsed_command=parsed_command,
+                relevant_text=relevant_text, route=route, query=query, intent=_intent)
+            if not gate_reason:
+                probe_hit = await self._probe_cache_turn(
+                    user_id=user_id, query=effective_query, messages=llm_messages,
+                    search_query=search_query, rule_id=rule_id, model=model,
+                    profile_hash=cache_policy.digest(index_text + "\n" + profile_text),
+                    skills_hash=cache_policy.digest(skills_text + "\n" + instruction_text),
+                    request_id=user_msg.message_id)
+                if probe_hit is not None:
+                    async for ev in self._finish_probe_hit(
+                            session, user_msg, probe_hit, _intent, runtime_skill,
+                            use_knowledge, llm_provider, llm_messages):
+                        yield ev
+                    return
+            else:
+                self._note_cache_skip(gate_reason)
 
             if realtime_direct:
                 # 纯实时直调：显式记录被跳过的阶段（过程面板展示原因，而非阶段凭空消失）
@@ -1075,6 +1074,9 @@ class ChatService:
                     asyncio.to_thread(knowledge_service.retrieve_for_user, search_query, user_id)
                 )
                 tasks.add(retrieve_task)
+        else:
+            # 未启用知识库：不做检索前探针，仅生成前精确/语义合同判定（同样落 span 归因）
+            self._note_cache_skip("knowledge_disabled")
 
         if use_search:
             yield f"data: {self._json_event('status', {'phase': 'searching', 'message': '正在联网搜索...'})}\n\n"
@@ -1228,6 +1230,7 @@ class ChatService:
             if use_search and not search_context:
                 tool_messages.append({"role": "system", "content": "本轮普通联网搜索未取得有效资料，需明确说明；不得伪造搜索结果。"})
             tool_messages.append({"role": "user", "content": effective_query})
+            self._note_cache_skip("tool_turn")
             async with aclosing(self._personal_tool_turn(session, user_msg, tool_messages, selected_tools,
                     rule_id, model, use_knowledge, use_search, sources, search_results,
                     force_refresh or route.is_realtime or bool(re.search(r"最新|实时|现在|当前|latest|real.?time", query, re.I)),
@@ -1246,17 +1249,25 @@ class ChatService:
             obs.note_segment("checkpoint", resume_ctx)
         llm_messages.append({"role": "user", "content": augmented_query})
 
-        # 6.5 只有服务器签发的 v2 合同允许复用；旧标签不能触发缓存。
-        # 聊天模型在此才创建（延迟创建：工具轮/Agent 轮/探针命中已提前 return）
+        # 6.5 服务器签发完整请求合同；网关鉴权、选路与配额检查后统一读写。
+        # 聊天模型延迟创建：工具轮与 Agent 轮已提前 return。
         llm = LLMFactory.create_for_role("chat_answer", user_id, rule_id, model or None)
         cache_decision = {"kind": "bypass", "reason": "unavailable", "ttl_seconds": 0}
         if getattr(llm, "extra_body", None) is not None:
+            # 库外回退：启用知识库但本轮无可用证据（空库/相关度全过滤），
+            # 提示词已降级"基于自身知识回答"，属静态模型知识问答，允许缓存回写；
+            # 否则库外问题首问永不落库，重复/改述提问永远 miss。
+            knowledge_fallback = bool(use_knowledge and not sources
+                                      and not (context_text or "").strip())
             policy_args = dict(
                 use_knowledge=use_knowledge, use_search=use_search, has_history=bool(history_ctx),
                 has_memory=bool(relevant_text), attachments=bool(attachments),
-                tool_executed=bool(tool_context_text) or runtime_skill["tool_used"], force_refresh=force_refresh,
-                command="skills" if _SKILL_DISTILL_RE.search(query or "") else "",
+                tool_executed=bool(tool_context_text or runtime_skill["tool_used"] or runtime_skill["context"]
+                                   or cache_agent_attempted), force_refresh=force_refresh,
+                command=(parsed_command.name or ("resume" if resume_checkpoint_id else "")
+                         or ("skills" if _SKILL_DISTILL_RE.search(query or "") else "")),
                 evidence_sufficient=bool(sources) and evidence_sufficient,
+                knowledge_fallback=knowledge_fallback,
             )
             try:
                 preliminary = cache_policy.decide(effective_query, freshness="static", **policy_args)
@@ -1271,11 +1282,11 @@ class ChatService:
                     use_knowledge=use_knowledge, use_search=use_search,
                     profile_hash=cache_policy.digest(index_text + "\n" + profile_text),
                     skills_hash=cache_policy.digest(skills_text + "\n" + instruction_text),
-                    search_query=search_query)
+                    search_query=search_query, request_id=user_msg.message_id)
             except Exception:
                 llm.extra_body.pop("_gw_cache_contract", None)
-            # 写侧合同（检索后签发）：读侧命中检查已在 2.7 探针完成（意图改写后、检索前）
-            obs.record_step("cache_write_policy", f"{cache_decision['kind']} {cache_decision['reason']}", fail_trace=False)
+            # 同一合同约束读取与写入；依赖在网关侧再次复核。
+            obs.record_step("cache_policy", f"{cache_decision['kind']} {cache_decision['reason']}", fail_trace=False)
 
         # 7. 流式 LLM 生成
         # L1 微压缩：主生成调用前清理可重现的旧工具结果（零调用，配对不变）
@@ -1293,10 +1304,13 @@ class ChatService:
                     full_response += chunk
                     if getattr(llm, "cache_info", {}).get("hit") and not cache_decision.get("notified"):
                         cache_decision["notified"] = True
+                        sources = llm.cache_info.get("sources") or []
+                        yield f"data: {self._json_event('status', {'phase': 'retrieved', 'message': '缓存命中，复用已核验答案及其原来源', 'sources': sources})}\n\n"
                         yield f"data: {self._json_event('cache_hit', {'cache_info': llm.cache_info, 'score': llm.cache_info.get('score')})}\n\n"
                     yield f"data: {self._json_event('token', {'content': chunk})}\n\n"
         except (asyncio.CancelledError, GeneratorExit):
             obs.record_llm("answer", llm_messages, full_response, t0=t_gen, status="cancelled")
+            self._note_generation_cache(llm, cache_decision, user_id, user_msg.message_id)
             raise
         except Exception as e:
             llm_error = e
@@ -1331,11 +1345,14 @@ class ChatService:
                                 yield f"data: {self._json_event('token', {'content': chunk})}\n\n"
                     except (asyncio.CancelledError, GeneratorExit):
                         obs.record_llm("answer", llm_messages, full_response, t0=t_gen, status="cancelled")
+                        self._note_generation_cache(llm, cache_decision, user_id, user_msg.message_id)
                         raise
                     except Exception as e:
                         llm_error = e
         # 注：旧 OpenRouter 免费模型降级已移除——网关代理在多上游间自动故障切换，
         # 全部上游失败时错误直接下传（日志含路由规则/模型/上游链路）
+        # 生成阶段缓存判定落 span：命中/未命中+原因显性化（链路追踪缓存区块同源）
+        self._note_generation_cache(llm, cache_decision, user_id, user_msg.message_id)
 
         # 追踪层：最终生成 LLM 调用（完整 prompt + 回答；失败即标记 trace 失败）
         answer_pt, _ = obs.record_llm(
@@ -1541,36 +1558,187 @@ class ChatService:
                 search_query = search_query[:max(60, settings.OCR_RETRIEVAL_CHARS)]
             return search_query, {}
 
-    async def _finalize_cache_hit(self, session, user_msg, hit):
-        """整改2：检索前探针命中收尾——复用缓存答案与来源，跳过检索与生成。"""
-        answer = hit.get("answer") or ""
-        sources = hit.get("sources") or []
-        cache_info = {
-            "hit": True, "probe": True, "policy_version": 2,
-            "score": hit.get("score"), "cache_kind": hit.get("cache_kind"),
-            "created_at": hit.get("created_at"), "expires_at": hit.get("expires_at"),
-            "model": hit.get("model"),
-        }
-        yield f"data: {self._json_event('cache_hit', {'cache_info': cache_info, 'score': hit.get('score')})}\n\n"
-        score_label = hit.get("score")
-        yield f"data: {self._json_event('status', {'phase': 'retrieved', 'message': f'语义缓存命中（相似度 {score_label}），复用缓存答案与 {len(sources)} 份来源，跳过检索与生成', 'sources': sources})}\n\n"
-        cache_process = obs.build_process_snapshot(status="ok")
-        cache_process.update({"plan": [], "tools": [], "tool_sources": []})
-        assistant_msg = Message(role="assistant", content=answer, sources=sources,
-                                use_knowledge=True, cache_info=cache_info,
-                                agent_process=cache_process)
+    def _note_cache_skip(self, reason: str) -> None:
+        """未进入探针的分流也落 span：链路追踪显性化「未探测+原因」。"""
+        obs.record_step("cache_probe", f"未探测：{cache_policy.reason_text(reason)}",
+                        status="skipped", fail_trace=False,
+                        meta={"stage": "probe", "probed": False, "hit": False,
+                              "reason": reason, "reason_text": cache_policy.reason_text(reason)})
+
+    def _note_probe_miss(self, reason: str, t0=None) -> None:
+        """探针未命中落 span：原因码+可读说明（回落完整流水线）。"""
+        obs.record_step("cache_probe", f"miss {reason}：{cache_policy.reason_text(reason)}，回落完整流水线",
+                        t0=t0, fail_trace=False,
+                        meta={"stage": "probe", "probed": True, "hit": False,
+                              "reason": reason, "reason_text": cache_policy.reason_text(reason)})
+
+    def _note_generation_cache(self, llm, decision: dict, user_id: str, request_id: str) -> None:
+        """生成前 lookup 判定落 span：命中读 llm.cache_info；miss 回读网关 final 事件归因。
+
+        网关与业务同进程同库，事件按 request_id 关联；bypass 事件携带 decide 原因。
+        """
+        from app.services.gateway import semantic_cache
+        info = getattr(llm, "cache_info", {}) or {}
+        hit = bool(info.get("hit"))
+        reason = info.get("reason") or ""
+        score = info.get("score")
+        outcome = "hit" if hit else ""
+        if not hit:
+            ev = semantic_cache.final_event(user_id, request_id)
+            if ev:
+                hit = bool(ev.get("hit"))
+                reason = ev.get("reason") or reason
+                outcome = ev.get("outcome") or ""
+                if score is None:
+                    score = ev.get("score")
+            elif (decision or {}).get("kind") == "bypass":
+                # 无网关事件（如未出网/取消）：策略旁路轮显性化为 bypass 而非 miss
+                outcome = "bypass"
+        if not hit and not reason:
+            reason = ("cache_disabled" if not semantic_cache.semantic_cache_enabled()
+                      else (decision or {}).get("reason") or "miss")
+        obs.record_step(
+            "semantic_cache",
+            "命中：复用缓存答案及原来源，跳过上游生成" if hit
+            else f"未命中：{cache_policy.reason_text(reason)}",
+            fail_trace=False,
+            meta={"stage": "generation", "hit": hit, "outcome": outcome,
+                  "reason": "" if hit else reason,
+                  "reason_text": "" if hit else cache_policy.reason_text(reason),
+                  "score": score})
+
+    @staticmethod
+    def _probe_gate_reason(*, use_knowledge, realtime_direct, reuse_snapshot, use_search,
+                           attachments, selected_tools, force_refresh, resume_checkpoint_id,
+                           tool_context_text, runtime_skill, cache_agent_attempted,
+                           parsed_command, relevant_text, route, query, intent) -> str:
+        """探针门禁归因：返回第一个动态信号码（空=允许探测），与 decide 同口径。"""
+        if not use_knowledge:
+            return "knowledge_disabled"
+        if realtime_direct:
+            return "realtime_route"
+        if reuse_snapshot:
+            return "snapshot_reuse"
+        if use_search:
+            return "web_search_enabled"
+        if attachments:
+            return "attachments"
+        if selected_tools:
+            return "tool_turn"
+        if force_refresh:
+            return "force_refresh"
+        if resume_checkpoint_id:
+            return "checkpoint_resume"
+        if tool_context_text:
+            return "attachment_tool"
+        if runtime_skill["context"] or runtime_skill["tool_used"]:
+            return "skill_runtime"
+        if cache_agent_attempted:
+            return "agent_route"
+        if parsed_command.name:
+            return "capability_workflow"
+        if relevant_text:
+            return "personalized_context"
+        if route.is_realtime:
+            return "dynamic_query"
+        if _SKILL_DISTILL_RE.search(query or ""):
+            return "capability_workflow"
+        if (intent or {}).get("freshness") != "static":
+            return "freshness_unverified"
+        return ""
+
+    async def _probe_cache_turn(self, *, user_id, query, messages, search_query, rule_id, model,
+                                profile_hash, skills_hash, request_id):
+        """检索前缓存探针：签发轻量 ticket 交网关用条目自带 deps/revisions 自核验。
+
+        命中返回网关合成响应（含答案与原来源）；miss/未启用/任何异常返回 None，
+        调用方回落完整流水线（检索→完整合同→生成→回写）。探针不出网上游，
+        配额由网关在命中时才认领（miss 不计数）。
+        """
+        from app.services.gateway import semantic_cache
+        if not (cache_policy.signing_key() and semantic_cache.semantic_cache_enabled()):
+            self._note_cache_skip("signing_not_configured" if not cache_policy.signing_key() else "cache_disabled")
+            return None
+        try:
+            llm = LLMFactory.create_for_role("chat_answer", user_id, rule_id, model or None)
+            if getattr(llm, "extra_body", None) is None:
+                self._note_cache_skip("route_unavailable")
+                return None
+            ticket = cache_policy.sign_ticket(
+                user_id=user_id, query=query, messages=messages, model=llm.model,
+                search_query=search_query, profile_hash=profile_hash, skills_hash=skills_hash,
+                request_id=request_id, freshness="static")
+            if not ticket:
+                self._note_cache_skip("ticket_refused")
+                return None
+            # generation 参数与步骤 7 主生成调用一致（max_tokens 输出帽），
+            # 保证探针指纹与回写条目指纹同口径；_gw_* 提示不参与指纹。
+            body = {"model": llm.model, "messages": [{"role": "user", "content": query}],
+                    "stream": False, **llm.extra_body,
+                    "_gw_cache_ticket": ticket, "_gw_cache_probe_only": True}
+            cap = int(getattr(settings, "LLM_OUTPUT_CAP_TOKENS", 4000))
+            if cap > 0:
+                body["max_tokens"] = cap
+            t0 = time.monotonic()
+            async with httpx.AsyncClient(timeout=httpx.Timeout(12, connect=5)) as client:
+                resp = await client.post(f"{llm.base_url.rstrip('/')}/chat/completions",
+                                         json=body, headers={"Authorization": f"Bearer {llm.api_key}"})
+            if resp.status_code != 200:
+                self._note_probe_miss("probe_http_error", t0=t0)
+                return None
+            data = resp.json()
+            if data.get("_gw_cache") != "hit":
+                reason = (data.get("_gw_cache_info") or {}).get("reason") or "miss"
+                self._note_probe_miss(reason, t0=t0)
+                return None
+            obs.record_step("cache_probe", "hit，跳过检索/重排/证据校验/生成", t0=t0, fail_trace=False,
+                            meta={"stage": "probe", "probed": True, "hit": True, "reason": "",
+                                  "reason_text": "", "score": (data.get("_gw_cache_info") or {}).get("score")})
+            return data
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
+        except Exception as e:
+            logger.warning("检索前缓存探针失败，回落完整流水线: %s", e)
+            self._note_probe_miss("probe_error")
+            return None
+
+    async def _finish_probe_hit(self, session, user_msg, probe_hit, intent, runtime_skill,
+                                use_knowledge, llm_provider, messages):
+        """检索前探针命中短路收尾：与步骤 7 缓存命中同形态发事件并持久化。
+
+        跳过检索/重排/证据校验/生成；后台摘要/记忆与用量入账与步骤 8 同口径。
+        """
+        from copy import copy
+        info = probe_hit.get("_gw_cache_info") or {}
+        answer = ((probe_hit.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        sources = info.get("sources") or []
+        obs.record_skip("knowledge_retrieve", "检索前缓存命中，跳过知识检索")
+        obs.record_skip("rerank", "检索前缓存命中，跳过重排序")
+        obs.record_skip("evidence_check", "检索前缓存命中，跳过证据校验")
+        yield f"data: {self._json_event('status', {'phase': 'retrieved', 'message': '缓存命中，复用已核验答案及其原来源', 'sources': sources})}\n\n"
+        yield f"data: {self._json_event('cache_hit', {'cache_info': info, 'score': info.get('score')})}\n\n"
+        yield f"data: {self._json_event('token', {'content': answer})}\n\n"
+        fast_process = obs.build_process_snapshot(intent=intent or None, status="ok")
+        fast_process.update({"plan": [], "tools": runtime_skill["records"], "tool_sources": []})
+        assistant_msg = Message(
+            role="assistant", content=answer, sources=sources, search_results=[],
+            use_knowledge=use_knowledge, use_search=False, is_realtime=False,
+            cache_info=info, agent_process=fast_process,
+        )
         assistant_msg.agent_process["final_message_id"] = assistant_msg.message_id
+        summary_session = copy(session)
+        summary_session.messages = [*session.messages, assistant_msg]
+        await self._post_turn_background(summary_session, user_msg, assistant_msg, llm_provider)
+        if not db.query_one("SELECT message_id FROM chat_messages WHERE message_id=?", (user_msg.message_id,)):
+            raise asyncio.CancelledError()
         session.add_message(assistant_msg)
         self._persist_session(session)
-        obs.note_segment("knowledge", "\n".join(s.get("text") or s.get("title") or "" for s in sources))
-        obs.flush_segments([], None)
-        # 分块流式回放，前端体验与正常生成一致
-        for i in range(0, len(answer), 24):
-            yield f"data: {self._json_event('token', {'content': answer[i:i + 24]})}\n\n"
-            await asyncio.sleep(0.01)
         from app.services.usage import record_usage
-        record_usage(session.user_id, len(user_msg.content or ""), len(answer),
-                     use_knowledge=True, use_search=False)
+        record_usage(
+            session.user_id,
+            sum(len(m.get("content", "")) for m in messages) + len(user_msg.content or ""),
+            len(answer), use_knowledge=use_knowledge, use_search=False,
+        )
         yield f"data: {self._json_event('done', {'session_id': session.session_id, 'user_message_id': user_msg.message_id, 'message': assistant_msg.to_dict()})}\n\n"
 
     async def _personal_tool_turn(self, session, user_msg, messages, tools, rule_id, model,

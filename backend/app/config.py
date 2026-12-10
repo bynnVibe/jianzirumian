@@ -259,17 +259,17 @@ class Settings:
     WIKI_CONVERSATION_MIN_QUERY_LEN: int = int(os.getenv("WIKI_CONVERSATION_MIN_QUERY_LEN", "4"))
 
     # ---- 语义缓存（构建在网关层：代理拦截 chat_answer，命中直回、跳过上游 LLM） ----
-    # 缓存分「公共/个人」域：公共域所有用户共享复用，个人域仅本用户可见；
-    # 并按「实时/非实时」+ 命中热度分档设置 TTL（阶梯形过期）。
+    # 当前仅个人域静态答案复用，固定硬期限且命中不续期；旧公共/阶梯配置仅兼容保留。
     # 总开关（可在系统设置页运行时覆盖）
     SEMANTIC_CACHE_ENABLED: bool = os.getenv("SEMANTIC_CACHE_ENABLED", "true").lower() == "true"
     # 命中判定阈值（余弦相似度下限，clamp 0.5-0.99，系统设置页可运行时覆盖）。
-    # 分层决策：[阈值, 0.95) 走 LLM 等价性二次验证防误命中；≥0.95 高置信直放。
-    # 中文短问同义改述余弦实测约 0.74-0.90，默认 0.70 配合验证带兼顾命中与安全。
+    # 相似度只决定候选召回；所有非原问精确命中均需等价验证，不确定即未命中。
     SEMANTIC_CACHE_THRESHOLD: float = float(os.getenv("SEMANTIC_CACHE_THRESHOLD", "0.70"))
-    # v2 合同必须由业务后端签发；缺少至少 32 字符的独立密钥时安全旁路。
+    # 合同必须由业务后端签发；缺少至少 32 字符的独立密钥时安全旁路。
     ANSWER_CACHE_SIGNING_KEY: str = os.getenv("ANSWER_CACHE_SIGNING_KEY", "")
     ANSWER_CACHE_TTL_SECONDS: int = int(os.getenv("ANSWER_CACHE_TTL_SECONDS", "86400"))
+    # 同名模型升级或向量预处理变化时递增；与模型和路由身份共同隔离向量空间。
+    ANSWER_CACHE_EMBEDDING_EPOCH: str = os.getenv("ANSWER_CACHE_EMBEDDING_EPOCH", "1")
     # 单用户（个人域）缓存条目上限（超出按最近最少使用淘汰）
     SEMANTIC_CACHE_MAX_ENTRIES: int = int(os.getenv("SEMANTIC_CACHE_MAX_ENTRIES", "200"))
     # 参与匹配/写入的提问最小长度（过滤过短寒暄）

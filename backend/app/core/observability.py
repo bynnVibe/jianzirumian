@@ -1685,6 +1685,24 @@ def list_traces(agent: str = "", status: str = "", limit: int = 30, offset: int 
     items = [dict(r) for r in rows]
     mapping = _resolve_usernames([it.get("user_id") for it in items])
     items = [_attach_username(it, mapping) for it in items]
+    # 列表徽标：本页 trace 的缓存判定汇总（只读 cache span 的 meta，不拉全量 span）
+    if items:
+        ids = [it["id"] for it in items]
+        marks = ",".join("?" * len(ids))
+        try:
+            crows = db.query(
+                "SELECT trace_id, kind, name, meta FROM agent_spans"
+                f" WHERE trace_id IN ({marks}) AND kind='step' AND name IN ('cache_probe','semantic_cache')",
+                tuple(ids))
+            grouped: dict = {}
+            for r in crows:
+                grouped.setdefault(r["trace_id"], []).append(dict(r))
+            for it in items:
+                it["cache"] = cache_trace_summary(grouped.get(it["id"], []))
+        except Exception as e:
+            logger.warning("trace 列表缓存判定汇总失败（降级为 none）: %s", e)
+            for it in items:
+                it["cache"] = {"state": "none", "reason": "", "reason_text": "", "stages": []}
     return {"total": total["n"] if total else 0, "items": items}
 
 
@@ -1695,9 +1713,69 @@ def get_trace(trace_id: str) -> Optional[dict]:
     spans = [dict(r) for r in db.query(
         "SELECT * FROM agent_spans WHERE trace_id = ? ORDER BY seq", (trace_id,)
     )]
-    item = {**dict(row), "spans": spans}
+    item = {**dict(row), "spans": spans, "cache": cache_trace_summary(spans)}
     mapping = _resolve_usernames([item.get("user_id")])
     return _attach_username(item, mapping)
+
+
+_CACHE_SPAN_NAMES = ("cache_probe", "semantic_cache")
+
+
+def cache_trace_summary(spans: list) -> dict:
+    """从 cache_probe/semantic_cache span 的 meta 汇总本轮缓存判定（列表徽标+详情区块同源）。
+
+    state：hit=任一阶段命中；miss=探测/查询后未命中；bypass=策略/分流旁路未复用；
+    none=无判定记录（旧 trace 或非聊天链路）。stages 按探针→生成前顺序给出归因。
+    """
+    stages = []
+    for s in spans or []:
+        if s.get("kind") != "step" or s.get("name") not in _CACHE_SPAN_NAMES:
+            continue
+        meta = s.get("meta") or ""
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta) if meta else {}
+            except (ValueError, TypeError):
+                meta = {}
+        if not isinstance(meta, dict) or not meta.get("stage"):
+            continue
+        stages.append(meta)
+    probe = next((m for m in stages if m.get("stage") == "probe"), None)
+    gen = next((m for m in stages if m.get("stage") == "generation"), None)
+    rows = []
+    if probe:
+        rows.append({"stage": "probe", "probed": bool(probe.get("probed")),
+                     "hit": bool(probe.get("hit")), "skipped": False,
+                     "reason": probe.get("reason") or "",
+                     "reason_text": probe.get("reason_text") or "",
+                     "score": probe.get("score")})
+    if gen:
+        rows.append({"stage": "generation", "probed": True,
+                     "hit": bool(gen.get("hit")), "skipped": False,
+                     "reason": gen.get("reason") or "",
+                     "reason_text": gen.get("reason_text") or "",
+                     "score": gen.get("score"), "outcome": gen.get("outcome") or ""})
+    elif probe and probe.get("hit"):
+        # 探针命中短路：生成前判定不再执行，显性化「跳过」而非缺失
+        rows.append({"stage": "generation", "probed": True, "hit": False, "skipped": True,
+                     "reason": "probe_hit", "reason_text": "检索前探针已命中，生成前判定跳过",
+                     "score": None, "outcome": ""})
+    hit = any(r["hit"] for r in rows)
+    if hit:
+        state, reason = "hit", ""
+    elif gen and (gen.get("outcome") or "") == "bypass":
+        state, reason = "bypass", gen.get("reason") or ""
+    elif gen:
+        state, reason = "miss", gen.get("reason") or (probe or {}).get("reason") or ""
+    elif probe and probe.get("probed"):
+        state, reason = "miss", probe.get("reason") or ""
+    elif probe:
+        state, reason = "bypass", probe.get("reason") or ""
+    else:
+        state, reason = "none", ""
+    from app.services import cache_policy
+    return {"state": state, "reason": reason,
+            "reason_text": cache_policy.reason_text(reason) if reason else "", "stages": rows}
 
 
 def get_trace_logs(trace_id: str, cursor: str = "", limit: int = 100) -> Optional[dict]:

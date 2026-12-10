@@ -13,7 +13,7 @@
       </div>
     </div>
     <p class="cache-sub">
-      v2 仅复用通过上下文和证据校验的个人答案，知识检索仍会执行。命中率只统计符合缓存条件的请求；命中不续期。节省为估算值，不是实际账单，验证可能消耗模型 Token。详情已脱敏。
+      政策 v{{ data?.policy_version || 3 }} 仅复用通过完整上下文和证据校验的个人答案，知识检索仍执行。命中率按符合条件的请求去重；命中不续期。尚无配对基线，净节省待评测；向量与等价验证仍可能消耗 Token。详情已脱敏。
     </p>
     <p v-if="errorMsg" class="inline-error">{{ errorMsg }}</p>
     <div v-if="loading && !data" class="empty-hint">加载缓存监控中…</div>
@@ -27,15 +27,15 @@
         </div>
         <div class="metric-card">
           <span class="metric-num good">{{ fmtDuration(data.overview.saved_time_ms) }}</span>
-          <span class="metric-label">估算节省时间（未扣除验证成本）</span>
+          <span class="metric-label">净节省时间（需配对评测）</span>
         </div>
         <div class="metric-card">
           <span class="metric-num good">{{ formatNum(data.overview.saved_tokens) }}</span>
-          <span class="metric-label">估算节省回答 Token</span>
+          <span class="metric-label">净节省 Token（需计入辅助调用）</span>
         </div>
         <div class="metric-card">
           <span class="metric-num">{{ data.space.mb }} MB</span>
-          <span class="metric-label">空间占用（{{ data.space.entries }} 条 · 公共 {{ data.space.public_entries }} / 个人 {{ data.space.personal_entries }} · 过期 {{ data.space.expired_entries }}）</span>
+          <span class="metric-label">UTF-8 载荷（不含页与索引 · {{ data.space.entries }} 条 · 公共 {{ data.space.public_entries }} / 个人 {{ data.space.personal_entries }} · 过期 {{ data.space.expired_entries }}）</span>
         </div>
       </div>
 
@@ -54,7 +54,7 @@
           <tr>
             <td><span class="hit-tag hit">缓存命中</span></td>
             <td>{{ data.comparison.hit_avg_latency_ms }} ms（查找开销）</td>
-            <td>≈ 0（复用缓存答案）</td>
+            <td>回答生成 0；辅助调用另计</td>
             <td>{{ data.overview.hits }}</td>
           </tr>
           <tr>
@@ -67,10 +67,10 @@
       </table>
 
       <!-- 每日趋势 -->
-      <div class="cache-block-title">每日命中率与节省 Token</div>
+      <div class="cache-block-title">每日请求命中率</div>
       <div class="trend-chart" v-if="data.daily.length">
         <div v-for="row in data.daily" :key="row.day" class="trend-col"
-          :title="`${row.day} · 命中率 ${(row.hit_rate * 100).toFixed(1)}%（${row.hits} 命中 / ${row.misses} 未命中）· 节省 ${formatNum(row.saved_tokens)} Token`">
+          :title="`${row.day} · 命中率 ${(row.hit_rate * 100).toFixed(1)}%（${row.hits} 命中 / ${row.misses} 未命中）· 净节省待配对评测`">
           <div class="trend-bar-wrap">
             <div class="trend-bar cache-bar" :style="{ height: rateBarH(row.hit_rate) + '%' }"></div>
           </div>
@@ -93,12 +93,12 @@
               <td>{{ e.hit_count }}</td>
               <td>{{ e.scope === 'public' ? '公共' : '个人' }}</td>
               <td>{{ e.ttl_label }}</td>
-              <td><span class="entry-state" :class="e.expired ? 'expired' : 'active'">{{ e.expired ? '已过期' : '有效' }}</span></td>
+              <td><span class="entry-state" :class="e.invalid_reason || e.expired ? 'expired' : 'active'">{{ e.invalid_reason ? reasonLabel(e.invalid_reason) : e.expired ? '已过期' : '待请求核验' }}</span></td>
               <td>{{ e.last_used_at || '-' }}</td>
             </tr>
             <tr v-if="expanded.has(e.id)" class="entry-drill">
               <td colspan="6"><p class="entry-answer">{{ e.answer || '（无答案摘要）' }}</p>
-                              <p class="cache-sub">{{ e.cache_kind === 'knowledge_semantic' ? '知识语义复用' : '模型精确复用' }} · {{ e.model }}<br>生成：{{ e.created_at }} · 到期：{{ e.expires_at }}<br>证据版本：{{ e.evidence_hash }}</p>
+                              <p class="cache-sub">{{ e.cache_kind === 'knowledge_semantic' ? '知识语义复用' : '完整请求精确复用' }} · {{ e.model }}<br>生成：{{ e.created_at }} · 到期：{{ e.expires_at }}<br>证据版本：{{ e.evidence_hash }}</p>
                             </td>
             </tr>
           </template>
@@ -124,10 +124,11 @@ let loadedAt = 0
 let requestId = 0
 
 function reasonLabel(reason) {
-  return ({ force_refresh: '用户强制刷新', web_search_enabled: '联网模式', dynamic_query: '动态问题', dependency_changed: '依赖变化', permission_changed: '权限变化', expired: '有效期已过', signing_not_configured: '未配置签名密钥', invalid_contract: '无有效合同', conversation_context: '多轮上下文', personalized_context: '个性化上下文', freshness_unverified: '时效尚未验证', tool_execution: '实际工具执行', disabled: '缓存已关闭' })[reason] || reason
+  return ({ force_refresh: '用户强制刷新', web_search_enabled: '联网模式', dynamic_query: '动态问题', dependency_changed: '依赖变化', permission_changed: '权限变化', expired: '有效期已过', signing_not_configured: '未配置签名密钥', invalid_contract: '无有效合同', conversation_context: '多轮上下文', personalized_context: '个性化上下文', freshness_unverified: '时效尚未验证', tool_execution: '实际工具执行', disabled: '缓存已关闭', legacy_policy: '旧政策已停用', dependency_unverifiable: '依赖不可验证', cache_error: '缓存故障降级' })[reason] || reason
 }
-function formatNum(n) { return Math.round(n || 0).toLocaleString('en-US') }
+function formatNum(n) { return n == null ? '待评测' : Math.round(n).toLocaleString('en-US') }
 function fmtDuration(ms) {
+  if (ms == null) return '待评测'
   const s = Math.round((ms || 0) / 1000)
   if (s < 60) return `${s} 秒`
   if (s < 3600) return `${(s / 60).toFixed(1)} 分钟`

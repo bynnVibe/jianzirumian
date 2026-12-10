@@ -139,6 +139,9 @@ class Ctx:
         self.cache_fingerprint = ""
         self.cache_info = {}
         self.cache_bypass_recorded = False
+        # 检索前探针（probe-only）：只查缓存不出网；配额延迟到命中才认领，
+        # miss 不计数（回落的完整流水线另行 prepare 认领，避免双计）。
+        self.cache_probe_only = False
 
 
 def _requested_tool_names(body: dict) -> List[str]:
@@ -196,15 +199,16 @@ def prepare(body: dict, raw_key: str, client_ip: str = "", kind: str = "chat") -
     elif ctx.user_id:
         # 旧链路无签名提示：兼容保留（不一刀切拒绝），归属来源显式标记
         ctx.attribution_source = "legacy_hint"
-    # 语义缓存提示（由业务层在意图识别后经 extra_body 注入）：
-    # _gw_cache_query=意图识别后的问题（缓存键）、_gw_cache_scope=public|personal、
-    # _gw_cache_realtime=是否实时。仅对回答类角色且无工具调用时启用。
+    # 业务层经 extra_body 注入签名缓存合同；回答类角色在完成网关准入后验证。
+    # 缺少完整合同、动态依赖或工具调用时旁路，旧缓存提示不能单独授权复用。
     ctx.cache_enabled = kind == "chat" and ctx.role in ("chat_answer", "assistant")
+    ctx.cache_probe_only = kind == "chat" and bool(body.get("_gw_cache_probe_only"))
     ctx.cache_scope = "personal"
     base = {
         "id": ctx.log_id, "created_at": ctx.created_at, "client_ip": ctx.client_ip,
         "model_requested": ctx.model_req, "stream": ctx.stream,
-        "request_body": json.dumps({k: v for k, v in body.items() if k != "_gw_cache_contract"}, ensure_ascii=False),
+        "request_body": json.dumps({k: v for k, v in body.items()
+                                    if k not in ("_gw_cache_contract", "_gw_cache_ticket")}, ensure_ascii=False),
         "key_id": "", "key_name": "",
         # 业务场景（role）：审计页据此展示「该链路是哪个业务模块发起的」
         "role": ctx.role,
@@ -287,7 +291,8 @@ def prepare(body: dict, raw_key: str, client_ip: str = "", kind: str = "chat") -
     if do_mask and findings:
         ctx.forward_body = scanned
         base["request_body"] = json.dumps(
-            {k: v for k, v in scanned.items() if k != "_gw_cache_contract"}, ensure_ascii=False)
+            {k: v for k, v in scanned.items()
+             if k not in ("_gw_cache_contract", "_gw_cache_ticket")}, ensure_ascii=False)
     sec_status = "blocked" if ctx.audit_action == "block" else ("warn" if findings else "ok")
     ctx.tracer.add(
         "security", "安全审计", sec_status,
@@ -407,6 +412,11 @@ def prepare(body: dict, raw_key: str, client_ip: str = "", kind: str = "chat") -
     logger.info("[网关选路] role=%s 路由规则「%s」→ 模型「%s」 上游候选 %d 个：%s",
                 ctx.role or "-", pat, ctx.model_req, len(ctx.candidates), health_note)
     ctx._base = base  # 供 finalize 复用
+    if ctx.cache_probe_only:
+        # probe-only 不认领配额：命中时由 cache_probe 认领（一个回答=一次计数），
+        # miss 回落的完整调用另行 prepare 认领，不会双计。
+        ctx.tracer.add("quota", "原子配额认领", "ok", "探针请求：延迟认领，仅缓存命中时计数")
+        return ctx
     try:
         remaining(ctx.deadline)
         ctx.key_row = key_svc.consume_request(ctx.key_row["id"], ctx.model_req)
@@ -536,61 +546,52 @@ def _cache_min_answer() -> int:
 
 
 async def _cache_lookup(ctx: Ctx) -> Optional[str]:
-    """出网前查缓存；命中返回缓存回答文本并记入链路，未命中/异常返回 None。
-
-    监控埋点：命中/未命中各记一条 semantic_cache_events（失败静默）；
-    miss 事件 id 存 ctx.cache_event_id，上游成功后按真实 usage 补记。
-    """
+    """鉴权与选路之后的唯一读取入口；重试聚合到一个最终请求事件。"""
     if not ctx.cache_enabled:
         return None
+    if "_gw_cache_contract" not in ctx.forward_body:
+        # 内部调用（评审/记忆抽取等）未签合同：不参与缓存也不记事件，避免污染命中率口径
+        return None
     t0 = time.monotonic()
+    hit, reason, outcome = None, "", "bypass"
+    request_id = getattr(ctx, "cache_request_id", "") or ctx.log_id
     try:
         contract, reason = cache_policy.verify_contract(ctx.forward_body, ctx.user_id)
         if not semantic_cache.semantic_cache_enabled():
-            contract, reason = {}, "disabled"
+            contract, reason = {}, "cache_disabled"
         ctx.cache_contract = contract
-        if not contract:
-            if not ctx.cache_bypass_recorded:
-                semantic_cache.record_event(user_id=ctx.user_id, hit=False, outcome="bypass", reason=reason)
-                ctx.cache_bypass_recorded = True
-            ctx.cache_info = {"hit": False, "reason": reason, "policy_version": 2}
-            return None
-        ctx.cache_query = contract["query"]
-        ctx.cache_fingerprint = cache_policy.fingerprint(
-            contract, model=ctx.model_req, upstream=up_svc.effective(ctx.upstream),
-            rule=ctx.rule or {}, body=ctx.forward_body)
-        async with asyncio.timeout(min(8, remaining(ctx.deadline))):
-            hit = await semantic_cache.lookup(
-                ctx.user_id, ctx.cache_query, contract=contract, fingerprint=ctx.cache_fingerprint)
+        if contract:
+            request_id = contract.get("request_id") or request_id
+            ctx.cache_request_id = request_id
+            ctx.cache_query = contract["query"]
+            outcome = "miss"
+            ctx.cache_fingerprint = cache_policy.fingerprint(
+                contract, model=ctx.model_req,
+                upstream={**(up_svc.effective(ctx.upstream) or {}), "id": (ctx.upstream or {}).get("id")},
+                rule=ctx.rule or {}, body=ctx.forward_body)
+            async with asyncio.timeout(min(8, remaining(ctx.deadline))):
+                hit, lreason = await semantic_cache.lookup_with_reason(
+                    ctx.user_id, ctx.cache_query, contract=contract, fingerprint=ctx.cache_fingerprint)
+            reason = lreason or reason
     except Exception as e:
         ctx.cache_contract = {}
-        logger.warning("[网关语义缓存] 查询失败，走上游: %s", e)
-        return None
+        reason = "cache_error"
+        logger.warning("[网关语义缓存] 查询失败，走上游: %s", type(e).__name__)
     latency_ms = int((time.monotonic() - t0) * 1000)
-    if hit and (hit.get("answer") or "").strip():
-        answer = hit.get("answer") or ""
-        # 命中即省去上游消耗：估算缓存答案+问题的 Token 作为节省量
-        est = agent_obs.estimate_tokens(answer) + agent_obs.estimate_tokens(ctx.cache_query)
-        if ctx.cache_event_id:
-            db.execute("UPDATE semantic_cache_events SET hit=1,outcome='hit',entry_id=?,score=?,"
-                       "saved_tokens=?,latency_ms=? WHERE id=?",
-                       (hit["id"], hit.get("score", 1), est, latency_ms, ctx.cache_event_id))
-        else:
-            semantic_cache.record_event(
-                user_id=ctx.user_id, hit=True, entry_id=hit["id"], score=hit.get("score"),
-                latency_ms=latency_ms, est_tokens=est, saved_tokens=est, question=ctx.cache_query)
-        ctx.cache_info = {k: hit.get(k) for k in ("score", "cache_kind", "created_at", "expires_at", "evidence_hash", "model")}
-        ctx.cache_info.update({"hit": True, "policy_version": 2})
-        ctx.tracer.add("cache", "语义缓存", "ok",
-                       f"命中（scope={hit.get('scope')} 相似度={hit.get('score')} "
-                       f"ttl={hit.get('ttl_label')}），跳过上游 LLM")
-        return answer
-    if not ctx.cache_event_id:
-        ctx.cache_event_id = semantic_cache.record_event(
-            user_id=ctx.user_id, scope=ctx.cache_scope, hit=False,
-            latency_ms=latency_ms, question=ctx.cache_query) or ""
-    ctx.tracer.add("cache", "语义缓存", "ok",
-                   f"未命中（scope={ctx.cache_scope} realtime={ctx.cache_realtime}），调用上游")
+    is_hit = bool(hit and (hit.get("answer") or "").strip())
+    ctx.cache_event_id = semantic_cache.record_event(
+        user_id=ctx.user_id, hit=is_hit, outcome="hit" if is_hit else outcome,
+        reason=reason, latency_ms=latency_ms, request_id=request_id, gateway_log_id=ctx.log_id,
+        entry_id=hit["id"] if is_hit else "", score=hit.get("score") if is_hit else None,
+        question=ctx.cache_query) or ""
+    ctx.cache_info = {"hit": False, "reason": reason, "policy_version": cache_policy.VERSION}
+    if is_hit:
+        ctx.cache_info.update({k: hit.get(k) for k in (
+            "score", "cache_kind", "created_at", "expires_at", "evidence_hash", "model", "sources", "snapshot_id")})
+        ctx.cache_info["hit"] = True
+        ctx.tracer.add("cache", "语义缓存", "ok", "合同与来源复核通过，复用答案及原来源，跳过上游生成")
+        return hit["answer"]
+    ctx.tracer.add("cache", "语义缓存", "ok", f"{reason or '未命中'}，调用上游")
     return None
 
 
@@ -602,11 +603,87 @@ async def _cache_store(ctx: Ctx, text: str) -> None:
     if len(ans) < _cache_min_answer():
         return
     try:
-        await semantic_cache.store(
-            ctx.user_id, ctx.cache_query, ans, contract=ctx.cache_contract,
-            fingerprint=ctx.cache_fingerprint, upstream_id=(ctx.upstream or {}).get("id", ""))
+        async with asyncio.timeout(min(8, remaining(ctx.deadline))):
+            await semantic_cache.store(
+                ctx.user_id, ctx.cache_query, ans, contract=ctx.cache_contract,
+                fingerprint=ctx.cache_fingerprint, upstream_id=(ctx.upstream or {}).get("id", ""))
     except Exception as e:
         logger.warning("[网关语义缓存] 回写失败: %s", e)
+
+
+async def cache_probe(ctx: Ctx) -> dict:
+    """检索前缓存探针（probe-only）：鉴权/选路后仅查缓存，绝不调用上游。
+
+    命中：认领配额 + 记 final hit 事件 + 合成答案及原来源返回（业务层据此
+    跳过检索/重排/证据校验/生成）；miss/核验失败：记 stage='probe' 事件
+    （不污染命中率分母）并返回 miss 标记，业务层回落完整流水线。
+    """
+    t0 = time.monotonic()
+    hit, reason, contract = None, "", {}
+    request_id = ctx.log_id
+    try:
+        if not ctx.cache_enabled:
+            reason = "cache_disabled"
+        else:
+            contract, reason = cache_policy.verify_ticket(ctx.forward_body, ctx.user_id)
+            if not semantic_cache.semantic_cache_enabled():
+                contract, reason = {}, "cache_disabled"
+        if contract:
+            request_id = contract.get("request_id") or request_id
+            ctx.cache_query = contract["query"]
+            candidates, _opened = _filter_circuit(ctx)
+            async with asyncio.timeout(min(8, remaining(ctx.deadline))):
+                for up in candidates[:_max_attempts(ctx)]:
+                    ctx.upstream = up
+                    fp = cache_policy.fingerprint(
+                        contract, model=ctx.model_req,
+                        upstream={**(up_svc.effective(up) or {}), "id": up.get("id")},
+                        rule=ctx.rule or {}, body=ctx.forward_body)
+                    hit, lreason = await semantic_cache.lookup_ticket_with_reason(
+                        ctx.user_id, contract["query"], contract=contract, fingerprint=fp)
+                    if hit:
+                        ctx.cache_fingerprint = fp
+                        break
+                    reason = lreason or reason
+    except Exception as e:
+        hit, contract, reason = None, {}, "cache_error"
+        logger.warning("[网关语义缓存] 检索前探针失败，回落完整流水线: %s", type(e).__name__)
+    latency_ms = int((time.monotonic() - t0) * 1000)
+    is_hit = bool(hit and (hit.get("answer") or "").strip())
+    if is_hit:
+        # 命中才认领配额（与 prepare 末尾同口径）；认领失败按 miss 回落，
+        # 完整流水线的 prepare 会给出明确的配额错误，不在探针里吞掉。
+        try:
+            remaining(ctx.deadline)
+            ctx.key_row = key_svc.consume_request(ctx.key_row["id"], ctx.model_req)
+            key_svc.record_usage(ctx.key_row["id"], ctx.user_id, requests=1)
+        except (key_svc.KeyRejected, TimeoutError) as e:
+            logger.warning("[网关语义缓存] 探针命中但配额认领失败，按 miss 回落: %s", e)
+            is_hit = False
+            reason = "quota_claim_failed"
+    if is_hit:
+        ctx.cache_hit = True
+        ctx.cache_info = {"hit": True, "reason": "", "policy_version": cache_policy.VERSION}
+        ctx.cache_info.update({k: hit.get(k) for k in (
+            "score", "cache_kind", "created_at", "expires_at", "evidence_hash", "model", "sources", "snapshot_id")})
+        semantic_cache.record_event(
+            user_id=ctx.user_id, hit=True, outcome="hit", reason="", latency_ms=latency_ms,
+            request_id=request_id, gateway_log_id=ctx.log_id, entry_id=hit["id"],
+            score=hit.get("score"), question=ctx.cache_query)
+        ctx.tracer.add("cache", "检索前探针", "ok",
+                       "ticket 与条目自核验通过，复用答案及原来源，跳过检索/重排/生成")
+        _finalize(ctx, status="ok", status_code=200, response_preview=hit["answer"])
+        return _synthetic_completion(ctx, hit["answer"])
+    ctx.cache_info = {"hit": False, "reason": reason or "miss", "policy_version": cache_policy.VERSION}
+    semantic_cache.record_event(
+        user_id=ctx.user_id, hit=False, outcome="miss", reason=reason or "miss",
+        latency_ms=latency_ms, request_id=request_id, gateway_log_id=ctx.log_id,
+        question=ctx.cache_query, stage="probe")
+    ctx.tracer.add("cache", "检索前探针", "ok", f"{reason or '未命中'}，回落完整流水线")
+    _finalize(ctx, status="ok", status_code=200, response_preview="")
+    resp = _synthetic_completion(ctx, "")
+    resp["_gw_cache"] = "miss"
+    return resp
 
 
 def _synthetic_completion(ctx: Ctx, text: str) -> dict:
@@ -636,6 +713,7 @@ def _synthetic_stream(ctx: Ctx, text: str) -> List[str]:
             "id": cid, "object": "chat.completion.chunk", "created": created,
             "model": ctx.model_req,
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             "_gw_cache_info": ctx.cache_info,
         }
         return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
@@ -709,7 +787,7 @@ async def _json_response(ctx: Ctx) -> tuple[int, dict]:
                 semantic_cache.update_event_tokens(ctx.cache_event_id, pt + ct)
             cached = _usage_cached(usage)
             preview, tool_calls = _extract_preview(normalized)
-            # 成功产出正文且非工具调用 → 回写语义缓存（按 public/personal + 实时阶梯 TTL）
+            # 正常停止且非工具调用才尝试写入；个人域、静态合同和硬期限由缓存再次核验。
             if sc < 400 and not tool_calls and (normalized.get("choices") or [{}])[0].get("finish_reason") == "stop":
                 await _cache_store(ctx, preview)
             ctx.tracer.add("response", "响应下游", "ok",

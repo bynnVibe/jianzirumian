@@ -41,16 +41,16 @@ export const GW_MODULES = [
     key: 'routes',
     label: '业务路由',
     sections: [
-      { key: 'bindings', label: '角色绑定', needs: [], range: false },
-      { key: 'default-model', label: '网关默认模型', needs: [], range: false },
+      // 角色绑定与网关默认模型同屏呈现，不再拆分子项（旧 ?section=default-model 深链回退默认项）
+      { key: 'bindings', label: '路由配置', needs: [], range: false },
     ],
   },
   {
     key: 'keys',
     label: '密钥 · 配额',
     sections: [
+      // 密钥列表与系统内部密钥同屏呈现，不再拆分子项（旧 ?section=internal 深链回退默认项）
       { key: 'list', label: '密钥与配额', needs: [], range: false },
-      { key: 'internal', label: '系统内部密钥', needs: [], range: false },
     ],
   },
   {

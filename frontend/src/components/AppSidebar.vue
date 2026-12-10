@@ -509,7 +509,7 @@
         <div class="cache-head">
           <div class="cache-head-text">
             <h3 class="modal-title">语义缓存（网关层）</h3>
-            <p class="cache-desc">仅个人域复用已验证的静态答案，硬期限最多 24 小时，命中不续期。意图改写后先探针缓存：命中复用答案与来源、跳过检索与生成；未命中走正常检索并核对权限与证据。相似度分层判定：≥0.95 直放，其余需 LLM 等价验证；仅被引用文档变更时失效。纯模型问答仅精确匹配。联网、动态问题、工具任务和强制刷新不复用最终答案。开关已统一到系统设置，开启后对所有用户生效。</p>
+            <p class="cache-desc">仅个人域复用静态答案，硬期限最多 24 小时，命中不续期。知识检索照常执行，网关完成鉴权、选路与配额检查后，核对完整上下文、来源及模型身份。非原问精确命中均需等价验证，高相似度不免检；多轮仅允许完整请求精确复用。知识、权限、配置或索引变化会使旧缓存失效。联网、动态问题、工具任务、任务续跑和强制刷新不复用最终答案。开关统一在系统设置。</p>
           </div>
           <div class="sc-global-status">
             <span class="sc-status-chip" :class="cacheStats.enabled ? 'on' : 'off'">{{ cacheStats.enabled ? '全局开启' : '已关闭' }}</span>
@@ -544,10 +544,10 @@
               </div>
               <div class="sc-a">{{ e.answer }}</div>
               <div class="sc-meta">
-                <span class="sc-ttl">{{ e.cache_kind === 'knowledge_semantic' ? '知识证据校验' : '纯模型精确匹配' }}</span>
+                <span class="sc-ttl">{{ e.cache_kind === 'knowledge_semantic' ? '知识证据校验' : '完整请求精确复用' }}</span>
                 <span>生成于 {{ fmtExpiry(e.created_at) }}</span>
                 <span v-if="e.evidence_hash" :title="e.evidence_hash">证据 {{ e.evidence_hash.slice(0, 10) }}</span>
-                <span class="sc-exp" :title="'过期时间'">{{ e.expired ? '已过期' : '至 ' + fmtExpiry(e.expires_at) }}</span>
+                <span class="sc-exp" :title="'过期时间'">{{ e.invalid_reason === 'legacy_policy' ? '旧政策已停用' : e.expired ? '已过期' : e.invalid_reason ? '依赖已失效' : '至 ' + fmtExpiry(e.expires_at) }}</span>
               </div>
             </div>
             <div class="sc-item-side">

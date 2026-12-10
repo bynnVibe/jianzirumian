@@ -1,84 +1,75 @@
 <template>
   <div class="panel">
-    <!-- ============ 子项：角色绑定 ============ -->
-    <template v-if="section === 'bindings'">
-      <div class="panel-head">
-        <div class="panel-intro">
-          <h2>业务路由 · role → 规则 + 模型</h2>
-          <p>
-            为不同业务角色指定<strong>路由规则</strong>与<strong>模型名</strong>。未配置的角色回退到<code>默认规则</code> + 网关默认模型。
-            规则下拉仅列出启用规则；选定规则后模型名仅可从<strong>该规则包含的模型</strong>中选择（也可手动输入），留空则走网关默认模型（不在规则上游模型清单内时自动在规则内<strong>随机均衡</strong>选取）。留空并保存即清除该角色绑定。
-          </p>
-          <p class="strict-note">
-            ⚠️ <strong>严格绑定</strong>：角色绑定规则后，网关只会在该规则的上游内选择支持该模型的上游出网；
-            若无任何上游支持，将直接报错（503）而<strong>不会静默回退到其他规则/默认规则</strong>。
-            规则的「模型模式」仅作规则名/模式匹配用途，不影响角色绑定选路；请确保绑定规则的上游模型列表覆盖该角色实际使用的模型。
-          </p>
-        </div>
-        <button class="btn btn-primary" :disabled="saving" @click="onSaveAll">{{ saving ? '保存中…' : '保存全部' }}</button>
-      </div>
-      <p v-if="errorMsg" class="err-tip">{{ errorMsg }}</p>
-      <p v-if="okMsg" class="ok-tip">{{ okMsg }}</p>
-      <div v-if="loading" class="mini-loading">加载路由中…</div>
-      <div v-else class="table-scroll">
-        <table class="route-table">
-          <thead>
-            <tr><th>业务角色</th><th>路由规则</th><th>模型名</th><th class="act">操作</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="r in rows" :key="r.role">
-              <td>
-                <div class="role-name">{{ roleLabel(r.role) }}</div>
-                <div class="role-key mono">{{ r.role }}</div>
-              </td>
-              <td>
-                <select v-model="r.rule_id" class="field-input">
-                  <option value="">（默认规则）</option>
-                  <option v-for="rule in rules" :key="rule.id" :value="rule.id">{{ rule.model_pattern }}</option>
-                </select>
-              </td>
-              <td>
-                <input v-model.trim="r.model_name" class="field-input mono" :list="'role-model-suggest-' + r.role"
-                       placeholder="（网关默认模型）" />
-              </td>
-              <td class="act">
-                <button class="btn btn-ghost sm" :disabled="!r.bound" @click="onClear(r)">清除</button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <datalist v-for="r in rows" :id="'role-model-suggest-' + r.role" :key="r.role">
-        <option v-for="m in modelsForRow(r)" :key="m" :value="m" />
-      </datalist>
-    </template>
-
-    <!-- ============ 子项：网关默认模型 ============ -->
-    <template v-else-if="section === 'default-model'">
+    <!-- 角色绑定与网关默认模型同屏呈现（单模块，不拆子项） -->
+    <div class="panel-head">
       <div class="panel-intro">
-        <h2>网关默认模型</h2>
-        <p>业务路由未指定模型名时的兜底出网模型（原系统设置「LLM 语言模型」职责并入）。独立保存，不影响角色绑定草稿。</p>
+        <h2>业务路由 · role → 规则 + 模型</h2>
+        <p>
+          为不同业务角色指定<strong>路由规则</strong>与<strong>模型名</strong>。未配置的角色回退到<code>默认规则</code> + 网关默认模型。
+          规则下拉仅列出启用规则；选定规则后模型名仅可从<strong>该规则包含的模型</strong>中选择（也可手动输入），留空则走网关默认模型（不在规则上游模型清单内时自动在规则内<strong>随机均衡</strong>选取）。留空并保存即清除该角色绑定。
+        </p>
+        <p class="strict-note">
+          ⚠️ <strong>严格绑定</strong>：角色绑定规则后，网关只会在该规则的上游内选择支持该模型的上游出网；
+          若无任何上游支持，将直接报错（503）而<strong>不会静默回退到其他规则/默认规则</strong>。
+          规则的「模型模式」仅作规则名/模式匹配用途，不影响角色绑定选路；请确保绑定规则的上游模型列表覆盖该角色实际使用的模型。
+        </p>
       </div>
-      <div class="default-model-row">
-        <span class="dm-label">网关默认模型</span>
-        <input v-model.trim="defaultModel" class="field-input mono dm-input" list="gw-default-model-suggest"
-               placeholder="（回退 .env API_MODEL）" />
-        <datalist id="gw-default-model-suggest">
-          <option v-for="m in allModels" :key="m" :value="m" />
-        </datalist>
-        <button class="btn btn-ghost sm" :disabled="savingDefault" @click="onSaveDefault">
-          {{ savingDefault ? '保存中…' : '保存默认模型' }}
-        </button>
-        <span v-if="defaultMsg" class="dm-msg">{{ defaultMsg }}</span>
-        <span class="dm-hint">角色未填模型名时使用该模型出网</span>
-      </div>
-      <p v-if="errorMsg" class="err-tip">{{ errorMsg }}</p>
-    </template>
+      <button class="btn btn-primary" :disabled="saving" @click="onSaveAll">{{ saving ? '保存中…' : '保存全部' }}</button>
+    </div>
+    <p v-if="errorMsg" class="err-tip">{{ errorMsg }}</p>
+    <p v-if="okMsg" class="ok-tip">{{ okMsg }}</p>
+    <div v-if="loading" class="mini-loading">加载路由中…</div>
+    <div v-else class="table-scroll">
+      <table class="route-table">
+        <thead>
+          <tr><th>业务角色</th><th>路由规则</th><th>模型名</th><th class="act">操作</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="r in rows" :key="r.role">
+            <td>
+              <div class="role-name">{{ roleLabel(r.role) }}</div>
+              <div class="role-key mono">{{ r.role }}</div>
+            </td>
+            <td>
+              <select v-model="r.rule_id" class="field-input">
+                <option value="">（默认规则）</option>
+                <option v-for="rule in rules" :key="rule.id" :value="rule.id">{{ rule.model_pattern }}</option>
+              </select>
+            </td>
+            <td>
+              <input v-model.trim="r.model_name" class="field-input mono" :list="'role-model-suggest-' + r.role"
+                     placeholder="（网关默认模型）" />
+            </td>
+            <td class="act">
+              <button class="btn btn-ghost sm" :disabled="!r.bound" @click="onClear(r)">清除</button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <datalist v-for="r in rows" :id="'role-model-suggest-' + r.role" :key="r.role">
+      <option v-for="m in modelsForRow(r)" :key="m" :value="m" />
+    </datalist>
+
+    <!-- 网关默认模型：独立保存，不影响角色绑定草稿 -->
+    <div class="default-model-row">
+      <span class="dm-label">网关默认模型</span>
+      <input v-model.trim="defaultModel" class="field-input mono dm-input" list="gw-default-model-suggest"
+             placeholder="（回退 .env API_MODEL）" />
+      <datalist id="gw-default-model-suggest">
+        <option v-for="m in allModels" :key="m" :value="m" />
+      </datalist>
+      <button class="btn btn-ghost sm" :disabled="savingDefault" @click="onSaveDefault">
+        {{ savingDefault ? '保存中…' : '保存默认模型' }}
+      </button>
+      <span v-if="defaultMsg" class="dm-msg">{{ defaultMsg }}</span>
+      <span class="dm-hint">角色未填模型名时使用该模型出网（原系统设置「LLM 语言模型」职责并入）</span>
+    </div>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onActivated, onDeactivated, onUnmounted, inject, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onActivated, onDeactivated, onUnmounted, inject } from 'vue'
 import {
   listGatewayRoleRoutes, upsertGatewayRoleRoute, deleteGatewayRoleRoute,
   listGatewayRoutingRules, getGatewaySettings, saveGatewaySettings,
@@ -86,7 +77,8 @@ import {
 import { roleLabel } from '@/utils/roleLabels'
 import { useQueryCacheStore } from '@/stores/queryCache'
 
-const props = defineProps({ section: { type: String, default: 'bindings' } })
+// section 仅为兼容父视图传参保留；角色绑定与默认模型已合并同屏，不再按子项分支
+defineProps({ section: { type: String, default: 'bindings' } })
 const queryCache = useQueryCacheStore()
 
 const roles = ref([])
@@ -106,6 +98,9 @@ const savingDefault = ref(false)
 const defaultMsg = ref('')
 let active = true
 let loadSeq = 0
+// KeepAlive 首次挂载时 onActivated 紧随 onMounted 触发；首次激活不重验，
+// 避免 revalidate 推进 loadSeq 导致在途 load() 的 loading 永不复位
+let activatedOnce = false
 
 const upstreamModels = computed(() => {
   const map = {}
@@ -210,7 +205,10 @@ async function revalidate() {
     })
     const serverDefault = sRes.data.settings?.default_model || ''
     if (!defaultDirty()) { defaultModel.value = serverDefault; savedDefault.value = serverDefault }
-  } catch { /* 重验失败保留旧数据，不打断草稿 */ }
+  } catch { /* 重验失败保留旧数据，不打断草稿 */ } finally {
+    // 重验与 load 共用序号：最新一次请求负责解除加载态，防止卡在「加载路由中…」
+    if (seq === loadSeq && active) loading.value = false
+  }
 }
 
 // 保存角色行：逐行提交，成功行推进基线，失败/未提交行保持 dirty；返回失败角色列表
@@ -316,13 +314,15 @@ async function refresh(force = 0) {
 }
 defineExpose({ refresh })
 
-watch(() => props.section, () => { errorMsg.value = ''; okMsg.value = '' })
-
 onMounted(async () => {
   await load()
   if (gwRegisterSource) gwRegisterSource({ id: DIRTY_ID, scope: 'routes', kind: 'config', label: '业务路由配置', isDirty, save: saveDirty, discard })
 })
-onActivated(() => { active = true; revalidate() })
+onActivated(() => {
+  active = true
+  if (!activatedOnce) { activatedOnce = true; return }
+  revalidate()
+})
 onDeactivated(() => { active = false; loadSeq++ })
 onUnmounted(() => { if (gwUnregisterSource) gwUnregisterSource(DIRTY_ID) })
 </script>

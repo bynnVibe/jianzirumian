@@ -56,6 +56,19 @@ async def chat_completions(request: Request):
     except proxy.GatewayError as e:
         return _err(e.status_code, e.message, e.code)
 
+    # 检索前缓存探针（probe-only）：只查缓存不出网，命中/未命中均合成响应；
+    # 配额延迟到命中才认领（见 proxy.cache_probe），miss 由业务层回落完整流水线。
+    if ctx.cache_probe_only:
+        try:
+            data = await until_disconnect(request, proxy.cache_probe(ctx))
+            resp = JSONResponse(status_code=200, content=data)
+        except proxy.GatewayError as e:
+            resp = _err(e.status_code, e.message, e.code)
+        resp.headers["X-Gateway-Risk"] = ctx.risk_level
+        if ctx.audit_action:
+            resp.headers["X-Gateway-Audit"] = ctx.audit_action
+        return resp
+
     if ctx.stream:
         return StreamingResponse(
             proxy.stream_response(ctx),

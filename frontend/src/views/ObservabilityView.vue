@@ -535,7 +535,7 @@
         <div v-if="loadingTraces" class="mini-loading">加载中…</div>
         <table class="obs-table trace-table" v-else-if="traces.length">
           <thead>
-            <tr><th>时间</th><th>Agent</th><th>用户</th><th>输入</th><th>状态</th><th>延迟</th><th>LLM/工具</th><th>Token</th></tr>
+            <tr><th>时间</th><th>Agent</th><th>用户</th><th>输入</th><th>状态</th><th>缓存</th><th>延迟</th><th>LLM/工具</th><th>Token</th></tr>
           </thead>
           <tbody>
             <tr v-for="t in traces" :key="t.id" class="trace-row" @click="openTrace(t.id)">
@@ -544,6 +544,11 @@
               <td :title="t.user_id">{{ t.username || t.user_id || '-' }}</td>
               <td class="cell-input" :title="t.input">{{ t.input || '-' }}</td>
               <td :title="`状态：${statusText(t.status)}${t.error ? ' · ' + t.error : ''}`"><span class="status-dot" :class="t.status"></span>{{ statusText(t.status) }}</td>
+              <td>
+                <span v-if="t.cache && t.cache.state !== 'none'" class="cache-badge" :class="t.cache.state"
+                      :title="t.cache.state === 'hit' ? '语义缓存命中，复用已核验答案' : (t.cache.reason_text || t.cache.reason)">{{ cacheStateText(t.cache.state) }}</span>
+                <span v-else class="cache-badge none" title="无缓存判定记录（旧 trace 或非聊天链路）">-</span>
+              </td>
               <td :title="`端到端耗时 ${t.latency_ms}ms`">{{ formatMs(t.latency_ms) }}</td>
               <td :title="`LLM 调用 ${t.llm_calls} 次 · 工具调用 ${t.tool_calls} 次`">{{ t.llm_calls }} / {{ t.tool_calls }}</td>
               <td :title="`prompt ${t.prompt_tokens} + completion ${t.completion_tokens}`">{{ formatNum(t.prompt_tokens + t.completion_tokens) }}</td>
@@ -981,6 +986,20 @@
           </span>
           <span :title="traceDetail.user_id">用户：{{ traceDetail.username || traceDetail.user_id || '-' }}</span>
           <span>开始：{{ formatTime(traceDetail.started_at) }}</span>
+        </div>
+        <!-- 语义缓存判定显性化：命中/未命中+原因（探针→生成前两道判定同源 span meta） -->
+        <div v-if="traceDetail.cache && traceDetail.cache.stages.length" class="trace-cache">
+          <div class="trace-cache-head">
+            <span class="span-io-label">语义缓存判定</span>
+            <span class="cache-badge" :class="traceDetail.cache.state">{{ cacheStateText(traceDetail.cache.state) }}</span>
+            <span v-if="traceDetail.cache.state !== 'hit' && traceDetail.cache.reason_text" class="trace-cache-overall">{{ traceDetail.cache.reason_text }}</span>
+          </div>
+          <div v-for="st in traceDetail.cache.stages" :key="st.stage" class="trace-cache-row">
+            <span class="trace-cache-stage">{{ st.stage === 'probe' ? '检索前探针' : '生成前 lookup' }}</span>
+            <span class="cache-badge" :class="cacheStageState(st)">{{ cacheStageText(st) }}</span>
+            <span class="trace-cache-reason">{{ st.hit ? '复用缓存答案及原来源' : (st.reason_text || st.reason || '-') }}</span>
+            <span v-if="st.score != null" class="trace-cache-score" title="语义相似度得分">score {{ Number(st.score).toFixed(2) }}</span>
+          </div>
         </div>
         <div class="trace-input">
           <span class="span-kind-badge step">输入</span>
@@ -1814,6 +1833,22 @@ function spanBarWidth(span) {
 // 口径与文案统一收敛在 utils/contextTokens（与上下文用量徽章同源，便于单测）。
 const traceTokenSummary = computed(() => traceTokenSummaryOf(traceDetail.value?.spans))
 
+// 缓存判定徽标文案（列表与详情弹窗同源 obs.cache_trace_summary）
+function cacheStateText(state) {
+  return { hit: '命中', miss: '未命中', bypass: '旁路', none: '未判定' }[state] || state
+}
+function cacheStageState(st) {
+  if (st.hit) return 'hit'
+  if (st.skipped || st.probed === false) return 'bypass'
+  return 'miss'
+}
+function cacheStageText(st) {
+  if (st.hit) return '命中'
+  if (st.skipped) return '跳过'
+  if (st.probed === false) return '未探测'
+  return '未命中'
+}
+
 function completionPercent(value) {
   return value == null ? '—' : `${(value * 100).toFixed(1)}%`
 }
@@ -1942,8 +1977,6 @@ function dayTipLines(row) {
 }
 
 .header-inner {
-  max-width: 1200px;
-  margin: 0 auto;
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
@@ -2005,8 +2038,7 @@ function dayTipLines(row) {
   flex: 1;
   min-height: 0;
   width: 100%;
-  max-width: 1200px;
-  margin: 0 auto;
+  /* 随窗口宽度自适应：不限宽居中，避免宽屏两侧大片留白、与头部 tab 错位 */
   padding: 16px 32px 24px;
   box-sizing: border-box;
   display: grid;
@@ -2021,9 +2053,9 @@ function dayTipLines(row) {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  align-self: start;
+  /* 撑满整列高度，子项少时不再悬空留白；超出时列内自滚 */
+  align-self: stretch;
   min-height: 0;
-  max-height: 100%;
   overflow-y: auto;
   padding: 8px;
   box-sizing: border-box;
@@ -2405,6 +2437,33 @@ function dayTipLines(row) {
 .status-dot.ok {
   background: #43a047;
 }
+
+/* 语义缓存判定徽标与详情区块（列表+弹窗同源） */
+.cache-badge {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  background: #ede6dc;
+  color: #6b5b45;
+}
+.cache-badge.hit { background: #e3f0e6; color: #2e6b3e; }
+.cache-badge.miss { background: #f7ece0; color: #96602a; }
+.cache-badge.bypass { background: #ede6dc; color: #6b5b45; }
+.cache-badge.none { background: #f2efe9; color: #9a9184; }
+.trace-cache {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid #e5ddd0;
+  border-radius: 8px;
+  background: #fbf9f5;
+}
+.trace-cache-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.trace-cache-overall { font-size: 12px; color: #96602a; }
+.trace-cache-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 12px; }
+.trace-cache-stage { flex: 0 0 88px; color: #6b5b45; font-weight: 600; }
+.trace-cache-reason { color: #5c5344; }
+.trace-cache-score { color: #9a9184; font-size: 11px; }
 
 .status-dot.error {
   background: #c62828;
